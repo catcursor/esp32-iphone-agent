@@ -2,7 +2,7 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-/// The screen as sent to the model: at most 540 px wide, JPEG 0.6. Upload is the slow part of a step
+/// The screen as sent to the model: at most 540 px on its short side (wide in portrait), JPEG 0.6. Upload is the slow part of a step
 /// (2026-10-17: a 153 KB home screen took ~6-9 s through the tunnel, the model itself 1.4 s), and the
 /// model answers in 0-1000 coordinates, so a smaller image keeps taps where they were.
 enum ModelImage {
@@ -25,7 +25,10 @@ enum ModelImage {
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = props[kCGImagePropertyPixelWidth] as? Int, let height = props[kCGImagePropertyPixelHeight] as? Int
         else { return jpeg }
-        var longSide = max(width, height) * min(maxWidth, width) / width
+        // the short side at most `maxWidth`: a landscape iPhone (a game) went at 540x250, a quarter of a portrait
+        // frame's pixels, and the model's taps missed build spots a few pixels across (2026-11-26, Kingdom Rush)
+        let short = max(min(width, height), 1)
+        var longSide = max(width, height) * min(maxWidth, short) / short
         if let maxPixels {
             let scale = (Double(maxPixels) / Double(max(width * height, 1))).squareRoot()
             guard scale < 1 else { return jpeg }
@@ -89,6 +92,32 @@ struct LLMError: LocalizedError {
         String(localized: "Manina AI's AI service is busy or didn't answer, so this run was paused. Tap Continue in a moment to pick up where it left off.")
     }
 
+    /// The AI service's content filter refused the request (2026-11-17: HTTP 500 sensitive_words_detected on a page
+    /// of trending headlines). The same screen would be refused again, so the run stops and says why.
+    static var contentRefused: String {
+        String(localized: "The AI service refused this screen, most likely because its content filter blocks words on it (news headlines and trending lists often trigger it). The run was paused. Leave this page, then tap Continue, or use another AI service.")
+    }
+
+    /// The user's own AI service refused the key (401/403): a wrong key, or a key of another provider (a key from
+    /// one service with another service picked). Asking again can't help, so the run stops and says where to look
+    /// instead of counting it as an unusable reply three times (checked on our test phone with a refused key).
+    static func keyRefused(status: Int) -> LLMError? {
+        guard status == 401 || status == 403 else { return nil }
+        return LLMError(message: String(localized: "The key is invalid or the provider is wrong — check Settings › Model."),
+                        status: status, kind: "key_invalid")
+    }
+
+    /// Any other server error from the user's own AI service: shown as it is, with what it usually means.
+    static func serverFailed(_ host: String, _ status: Int, _ text: String) -> String {
+        String(localized: "The AI service \(host) failed (HTTP \(status)), usually a passing problem on its side. Tap Continue in a moment. If it fails again on the same screen, the service may be refusing what is on it. Its reply: \(text)")
+    }
+
+    /// The error text of a request the provider's content filter refused (any provider's wording, any status).
+    nonisolated static func contentFiltered(_ errorText: String) -> Bool {
+        let text = errorText.lowercased()
+        return ["sensitive_words", "content_filter", "data_inspection_failed", "content_policy", "moderation"].contains { text.contains($0) }
+    }
+
     /// The free line ended this run (its lease): the run stops instead of retrying.
     static let trialRunEnded = LLMError(message: lineBusy, status: 503, kind: "trial_run_ended")
     /// The same when the run's time ran out: said as it is, not as a busy service (a run at 30 min, 2026-11-18).
@@ -98,6 +127,38 @@ struct LLMError: LocalizedError {
                  status: 503, kind: trialRunEnded.kind)
     }
     static let timeUpReasons: Set<String> = ["lease_ended", "lease_time_exhausted", "lease_expired"]
+    /// Ended by the gateway itself (a restart, an admin stop): said as that, not as time up. Continue goes on.
+    static var trialInterrupted: LLMError {
+        LLMError(message: String(localized: "The free line's server restarted, so this run was paused. Tap Continue to pick up where it left off."),
+                 status: 503, kind: trialRunEnded.kind)
+    }
+    /// A Manina AI key run the gateway closed after a long wait with no model call (lease_ended / lease_expired /
+    /// lease_idle): not a free run and not a busy service. Continue goes on under a new run.
+    static var keyRunPaused: LLMError {
+        LLMError(message: String(localized: "This run waited a long time without a step, so Manina AI closed it and it was paused. Tap Continue to pick up where it left off."),
+                 status: 503, kind: trialRunEnded.kind)
+    }
+    /// A key run at the end of its longest time (lease_time_exhausted).
+    static var keyRunTimeUp: LLMError {
+        LLMError(message: String(localized: "This run reached its time limit, so it was paused. Tap Continue to pick up where it left off."),
+                 status: 503, kind: trialRunEnded.kind)
+    }
+    /// A key run stopped by the gateway itself (a restart, an admin stop).
+    static var keyRunInterrupted: LLMError {
+        LLMError(message: String(localized: "Manina AI's server restarted, so this run was paused. Tap Continue to pick up where it left off."),
+                 status: 503, kind: trialRunEnded.kind)
+    }
+    static let keyRunIdleReasons: Set<String> = ["lease_ended", "lease_expired", "lease_idle"]
+    /// What a lease the server ended is told as, by its reason (nil: none given). `keyed`: a Manina AI key run.
+    static func leaseEnded(_ reason: String?, keyed: Bool = false) -> LLMError {
+        if keyed {
+            if reason == "lease_interrupted" { return keyRunInterrupted }
+            if reason == "lease_time_exhausted" { return keyRunTimeUp }
+            return keyRunIdleReasons.contains(reason ?? "") ? keyRunPaused : trialRunEnded
+        }
+        if reason == "lease_interrupted" { return trialInterrupted }
+        return timeUpReasons.contains(reason ?? "") ? trialTimeUp : trialRunEnded
+    }
 }
 
 /// Client for any OpenAI-compatible chat endpoint (vision models). Port of llm.py, with streaming:
@@ -109,7 +170,8 @@ struct LLMError: LocalizedError {
 
     let model: String
     let baseURL: URL
-    private let apiKey: String
+    private var apiKey: String  // ChatGPT sign-in: the access token, renewed after a 401
+    private let chatGPTAuth: ChatGPTAuth  // whose tokens renew it: the app's sign-in (tests: their own)
     let extra: [String: Any]
     private let headers: (() throws -> [String: String])?  // extra per-request headers (e.g. the free line's lease)
     /// false for the record reader: a 503 call_in_progress (the actor's call on the same lease) is not waited out.
@@ -118,7 +180,9 @@ struct LLMError: LocalizedError {
     private var auto: Bool
     // some reasoning models allow only their default temperature; drop it for good once the server says so
     private var sendsTemperature = true
-    private let session: URLSession
+    private let fixedSession: URLSession?  // tests; otherwise the shared pool's, looked up per call (NetPool.renew)
+    private let limits: (request: Double, resource: Double)
+    private var session: URLSession { fixedSession ?? NetPool.session(request: limits.request, resource: limits.resource) }
     private var retryAfter: Double?  // seconds, from the last response's Retry-After header
 
     /// Local diagnostics identify the destination without credentials, path or query parameters.
@@ -131,7 +195,9 @@ struct LLMError: LocalizedError {
     }
 
     init(baseURL: String, model: String, apiKey: String = "", extra: [String: Any] = [:],
-         tokenParam: String = "auto", session: URLSession? = nil, headers: (() throws -> [String: String])? = nil) {
+         tokenParam: String = "auto", session: URLSession? = nil, headers: (() throws -> [String: String])? = nil,
+         chatGPTAuth: ChatGPTAuth? = nil) {
+        self.chatGPTAuth = chatGPTAuth ?? .shared
         var trimmed = baseURL
         while trimmed.hasSuffix("/") { trimmed.removeLast() }
         self.baseURL = URL(string: trimmed) ?? URL(string: "http://invalid")!
@@ -142,13 +208,16 @@ struct LLMError: LocalizedError {
         // "auto": send max_tokens; switch for good if the server asks for max_completion_tokens
         if Self.tokenParams.contains(tokenParam) { (self.tokenParam, auto) = (tokenParam, false) }
         else { (self.tokenParam, auto) = ("max_tokens", true) }
-        let limits = Self.timeouts(baseURL: self.baseURL, freeLine: Trial.isTrial(trimmed))
-        self.session = session ?? {
-            let config = URLSessionConfiguration.default
-            config.timeoutIntervalForRequest = limits.request  // no byte for this long = hung; the agent retries
-            config.timeoutIntervalForResource = limits.resource
-            return URLSession(configuration: config)
-        }()
+        // request: no byte for this long = hung; the agent retries. Shared by every client with these limits (NetPool).
+        self.limits = Self.timeouts(baseURL: self.baseURL, freeLine: Trial.isTrial(trimmed))
+        self.fixedSession = session
+    }
+
+    /// Open the connection to the model's host now (a run's start), so its first call doesn't pay TCP + TLS. Only for
+    /// a host the user agreed to send to (AIConsent).
+    func warm() {
+        guard (try? AIConsent.check(baseURL.absoluteString)) != nil else { return }
+        NetPool.warm(GatewayRouter.shared.routed(baseURL), on: session)
     }
 
     /// Free models on OpenRouter queue and route; the free line can take up to about a minute before its first
@@ -179,17 +248,9 @@ struct LLMError: LocalizedError {
     private func once(system: String, text: String, images: [Data], maxTokens: Int,
                       temperature: Double) async throws -> ChatResult {
         onProgress?(.waiting)
-        var content: [[String: Any]] = images.map {
-            ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + $0.base64EncodedString()]]
-        }
-        content.append(["type": "text", "text": text])
-        var body: [String: Any] = ["model": model]
-        if sendsTemperature { body["temperature"] = temperature }
-        // DeepSeek thinks at effort high when `thinking` is omitted; Extra body can turn it back on (#118).
-        if baseURL.host?.lowercased() == "api.deepseek.com" { body["thinking"] = ["type": "disabled"] }
-        extra.forEach { body[$0.key] = $0.value }
-        body["messages"] = [["role": "system", "content": system], ["role": "user", "content": content]]
-        body["stream"] = true
+        var body = speaksResponses
+            ? Self.responsesBody(model: model, system: system, text: text, images: images, extra: extra)
+            : chatBody(system: system, text: text, images: images, temperature: temperature)
 
         let started = now()
         let kb = images.reduce(0) { $0 + $1.count } / 1024
@@ -207,13 +268,17 @@ struct LLMError: LocalizedError {
                     attempt += 1
                     DebugLog.write("llm: connection failed (\(e.code.rawValue)), retrying in 1.5 s")
                     try await Task.sleep(for: .seconds(1.5))
+                } catch let e as URLError where e.code == .timedOut && fixedSession == nil {
+                    NetPool.renew(session)  // the agent's retry, and every later call, go over a new connection
+                    DebugLog.write("llm: no answer in time; the next call opens a new connection")
+                    throw e
                 }
             }
         }
         do {
             (status, result, errorText) = try await send(body)
             // A 400 names one refused parameter at a time: a model may refuse both, in either order.
-            for _ in 0..<2 where status == 400 {
+            for _ in 0..<2 where status == 400 && !speaksResponses {
                 if auto && errorText.contains("max_completion_tokens") {
                     (tokenParam, auto) = ("max_completion_tokens", false)
                 } else if sendsTemperature && errorText.contains("temperature") {
@@ -223,19 +288,39 @@ struct LLMError: LocalizedError {
                 } else { break }
                 (status, result, errorText) = try await send(body)
             }
+            // ChatGPT sign-in: an access token refused mid-run is renewed once.
+            if speaksResponses && status == 401 {
+                apiKey = try await chatGPTAuth.accessToken(force: true)
+                (status, result, errorText) = try await send(body)
+            }
+            // The lease's own call still in progress: a look ahead just dropped (LookAhead), whose slot the gateway
+            // frees once it sees the disconnect, mostly well under a second. Asked again every 0.4 s for up to 6 s
+            // instead of the 3 s wait below, which every dropped look paid (2026-11-25: 8 such refusals a day).
+            var held = 0.0
+            while retriesBusy, status == 503, Self.busyReason(errorText) == "call_in_progress", held < Self.inProgressWait {
+                try await Task.sleep(for: .milliseconds(400))
+                held += 0.4
+                (status, result, errorText) = try await send(body)
+            }
+            if held > 0 { DebugLog.write(String(format: "llm: the lease's previous call held it %.1f s", held)) }
             // A busy upstream: once more. A per-minute rate limit: wait as told (Retry-After, at most 20 s), up
             // to twice. A daily quota (OpenRouter free models): retrying can't help, so say so plainly.
             // 5xx: Cloudflare's 520-524 too (2026-11-17: one 520 paused a run that a retry 3 s later carried on)
-            for attempt in 0..<2 where status == 429 || (500...599).contains(status) && status != 501 {
-                if status == 429 && Self.dailyLimit(errorText) { break }
+            for attempt in 0..<Self.busyRetries.count where status == 429 || (500...599).contains(status) && status != 501 {
+                if status == 429 && (Self.dailyLimit(errorText) || Self.chatGPTLimitError(errorText) != nil) { break }
+                if LLMError.contentFiltered(errorText) { break }  // the same screen is refused again
                 // the lease's time at its end: the gateway may extend it a moment later (2026-11-18: a run stopped
                 // as "time limit" one second before the gateway gave it 30 more minutes), so once more after 2 s
                 let atLeaseEnd = attempt == 0 && Self.busyReason(errorText) == "lease_time_exhausted"
                 if !atLeaseEnd, Self.trialRunEnded(errorText) || Self.trialUsedUp(errorText) || Self.keyError(errorText) != nil { break }  // final: asking again can't help
                 if !retriesBusy, Self.busyReason(errorText) == "call_in_progress" { break }  // the record reader: skip this screen
-                if status != 429 && attempt > 0 { break }
-                let wait = status == 429 ? min(retryAfter ?? 5, 20) : atLeaseEnd ? 2 : 3
-                DebugLog.write(String(format: "llm: HTTP %d, retrying in %.0f s", status, wait))
+                if status == 429 && attempt > 1 { break }
+                // the free line's upstream was saturated for this call (overflow_error): the next one usually goes
+                // through at once (2026-11-25: 3.2 s right after), so 0.5 s first
+                let saturated = Self.busyReason(errorText) == "overflow_error"
+                let wait = status == 429 ? min(retryAfter ?? 5, 20)
+                    : atLeaseEnd ? 2 : saturated && attempt == 0 ? 0.5 : Self.busyRetries[attempt]
+                DebugLog.write(String(format: "llm: HTTP %d, retrying in %.1f s", status, wait))
                 try await Task.sleep(for: .seconds(wait))
                 (status, result, errorText) = try await send(body)
             }
@@ -245,13 +330,23 @@ struct LLMError: LocalizedError {
         }
         guard (200..<300).contains(status), var result else {
             DebugLog.write(String(format: "llm ✗ HTTP %d after %.1f s: %@", status, now() - started, String(errorText.prefix(200))))
-            if Trial.isTrial(baseURL.absoluteString), let refused = Self.freeLineError(status: status, errorText: errorText) {
+            if Trial.isTrial(baseURL.absoluteString), let refused = Self.freeLineError(status: status, errorText: errorText,
+                                                                                                      keyed: Trial.shared.keyed) {
                 // a refused Manina AI key says nothing about the install's own token
                 if status == 401, Self.keyError(errorText) == nil { Trial.shared.tokenRefused() }  // token refused: the next run enrolls again
-                else if refused.kind == LLMError.trialRunEnded.kind { Trial.shared.runEnded() }
+                else if refused.kind == LLMError.trialRunEnded.kind { Trial.shared.runEnded(refused.reason) }
                 throw refused
             }
+            if speaksResponses, let limit = Self.chatGPTLimitError(errorText) { throw limit }
+            if speaksResponses && status == 401 { throw ChatGPTAuth.signInAgain }
             if status == 429 { throw Self.rateLimitError(errorText, openRouter: baseURL.host?.hasSuffix("openrouter.ai") == true) }
+            if LLMError.contentFiltered(errorText) {
+                throw LLMError(message: LLMError.contentRefused, status: status, kind: "content_filter")
+            }
+            if let refused = LLMError.keyRefused(status: status) { throw refused }
+            if status >= 500 {
+                throw LLMError(message: LLMError.serverFailed(baseURL.host ?? "", status, String(errorText.prefix(300))), status: status)
+            }
             throw LLMError(message: "LLM HTTP \(status): \(errorText.prefix(300))", status: status)
         }
         result.total = now() - started
@@ -261,6 +356,28 @@ struct LLMError: LocalizedError {
         return result
     }
 
+    private func chatBody(system: String, text: String, images: [Data], temperature: Double) -> [String: Any] {
+        var content: [[String: Any]] = images.map {
+            ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + $0.base64EncodedString()]]
+        }
+        // DeepSeek: the text before the screenshot. After it, 4 of 18 replies to the same step were a THINK line with
+        // no DO (asked again, 2-3 s each; a run looped on it for 41 steps); before it, 18 of 18 had their DO
+        // (deepseek-v4.1-flash, 2026-11-30).
+        if Self.textFirst(model) { content.insert(["type": "text", "text": text], at: 0) } else {
+            content.append(["type": "text", "text": text])
+        }
+        var body: [String: Any] = ["model": model]
+        if sendsTemperature { body["temperature"] = temperature }
+        // DeepSeek thinks at effort high when `thinking` is omitted; Extra body can turn it back on (#118).
+        if baseURL.host?.lowercased() == "api.deepseek.com" { body["thinking"] = ["type": "disabled"] }
+        extra.forEach { body[$0.key] = $0.value }
+        body["messages"] = [["role": "system", "content": system], ["role": "user", "content": content]]
+        body["stream"] = true
+        return body
+    }
+
+    nonisolated static func textFirst(_ model: String) -> Bool { model.lowercased().contains("deepseek") }
+
     /// OpenRouter's daily free-model quota ("free-models-per-day"), as opposed to the per-minute limit.
     static func dailyLimit(_ errorText: String) -> Bool {
         let t = errorText.lowercased()
@@ -269,6 +386,14 @@ struct LLMError: LocalizedError {
 
     /// The free line refused because this run's lease is over (idle too long, out of time, paused, call limit):
     /// every further call would be refused too.
+    /// A 5xx the line comes back from (a busy upstream, a slow upload refused at the door, Cloudflare's 52x): asked
+    /// again after these waits, about 25 s in all, before the run pauses. Once was not enough: on a slow link the
+    /// retry was refused like the first call and the run paused (2026-12-07, harness on the test phone).
+    nonisolated static let busyRetries: [Double] = [1.5, 3, 5, 7, 8]
+
+    /// How long a `call_in_progress` refusal is asked again quickly (then the usual 3 s retry).
+    static let inProgressWait = 6.0
+
     /// The free line's reason in a 503 `{"status":"busy","reason":…}`, else nil.
     nonisolated static func busyReason(_ errorText: String) -> String? {
         guard let body = try? JSONSerialization.jsonObject(with: Data(errorText.utf8)) as? [String: Any],
@@ -288,14 +413,8 @@ struct LLMError: LocalizedError {
     }
 
     /// A Manina AI key the gateway refuses: unknown, revoked or expired (key_invalid), or nothing left on its plan
-    /// or its own limit (key_balance, key_limit). Final: asking again can't help.
-    nonisolated static func keyError(_ errorText: String) -> TrialError? {
-        switch trialReason(errorText) {
-        case "key_invalid": return .keyRefused
-        case "key_balance", "key_limit": return .keyEmpty
-        default: return nil
-        }
-    }
+    /// (key_balance) or its own spending limit reached (key_limit), each with its own text. Final: asking again can't help.
+    nonisolated static func keyError(_ errorText: String) -> TrialError? { TrialError.key(trialReason(errorText)) }
 
     nonisolated static func trialReason(_ errorText: String) -> String? {
         let body = try? JSONSerialization.jsonObject(with: Data(errorText.utf8)) as? [String: Any]
@@ -304,7 +423,8 @@ struct LLMError: LocalizedError {
 
     /// Free line, an HTTP refusal: used up (all or today's) keeps its own text; the run ended by the server, a
     /// refused token and any 5xx read as busy. Nil: the request's own fault (400) or a per-minute limit (429).
-    nonisolated static func freeLineError(status: Int, errorText: String) -> LLMError? {
+    /// `keyed`: a Manina AI key run, whose ended lease is told as a key run's (leaseEnded).
+    nonisolated static func freeLineError(status: Int, errorText: String, keyed: Bool = false) -> LLMError? {
         let reason = trialReason(errorText)
         if let key = keyError(errorText) {
             return LLMError(message: key.localizedDescription, status: status, kind: "handsy_key", reason: reason)
@@ -316,9 +436,12 @@ struct LLMError: LocalizedError {
         default: break
         }
         if trialRunEnded(errorText) || status == 401 {
-            var ended = LLMError.timeUpReasons.contains(reason ?? "") ? LLMError.trialTimeUp : LLMError.trialRunEnded
+            var ended = LLMError.leaseEnded(reason, keyed: keyed)
             ended.reason = reason ?? "http_\(status)"
             return ended
+        }
+        if reason == "content_filtered" || LLMError.contentFiltered(errorText) {
+            return LLMError(message: LLMError.contentRefused, status: status, kind: "content_filter", reason: reason ?? "content_filtered")
         }
         guard status >= 500 else { return nil }
         return LLMError(message: LLMError.lineBusy, status: status, reason: reason ?? "http_\(status)")
@@ -366,7 +489,7 @@ struct LLMError: LocalizedError {
     /// The model ids from GET {base}/models (OpenAI list format: {"data": [{"id": ...}]}), in the endpoint's order.
     static func models(baseURL: String, apiKey: String) async throws -> [String] {
         var seen = Set<String>()
-        return try await listing(baseURL: baseURL, apiKey: apiKey).compactMap { ($0["id"] ?? $0["name"]) as? String }
+        return try await listing(baseURL: baseURL, apiKey: apiKey).compactMap { ($0["id"] ?? $0["name"] ?? $0["model"]) as? String }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
@@ -400,8 +523,11 @@ struct LLMError: LocalizedError {
         guard (200..<300).contains(status) else {
             throw LLMError(message: "GET /models: HTTP \(status) \(String(decoding: data.prefix(200), as: UTF8.self))")
         }
-        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        return (json?["data"] as? [[String: Any]]) ?? (json?["models"] as? [[String: Any]]) ?? []
+        // {"data": [{"id"}]} (OpenAI), {"models": [...]}, a bare array, or lists of plain ids
+        let json = try? JSONSerialization.jsonObject(with: data)
+        let dict = json as? [String: Any]
+        let items = (dict?["data"] ?? dict?["models"] ?? json) as? [Any] ?? []
+        return items.compactMap { $0 as? [String: Any] ?? ($0 as? String).map { ["id": $0] } }
     }
 
     private func post(_ body: [String: Any], maxTokens: Int, started: Double, requestID: String) async throws
@@ -410,7 +536,9 @@ struct LLMError: LocalizedError {
         var body = body
         // 自动协商只更改字段名，手动配置的输出上限应在每次重试中保持一致。
         let limits = Self.tokenParams.compactMap { body.removeValue(forKey: $0) }
-        if let configured = limits.first {
+        if speaksResponses {
+            // the Codex endpoint refuses an output limit
+        } else if let configured = limits.first {
             guard limits.count == 1, let value = configured as? Int, value > 0,
                   CFGetTypeID(configured as CFTypeRef) != CFBooleanGetTypeID() else {
                 throw LLMError(message: String(localized: "In Extra body JSON, use one positive integer for max_tokens or max_completion_tokens."))
@@ -419,7 +547,9 @@ struct LLMError: LocalizedError {
         } else {
             body[tokenParam] = maxTokens
         }
-        var request = URLRequest(url: baseURL.appendingPathComponent("chat/completions"))
+        // the gateway: on the region in use (GatewayRouter; a run's own region to its end); other hosts unchanged
+        let base = GatewayRouter.shared.routed(baseURL)
+        var request = URLRequest(url: base.appendingPathComponent(speaksResponses ? "responses" : "chat/completions"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !apiKey.isEmpty { request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
@@ -431,19 +561,36 @@ struct LLMError: LocalizedError {
 
         // Read and parse off the main thread (2026-11-19, Gaode: the gateway answered in 3.0 s, the app finished
         // reading 47 s later; the stream, with the free line's tree, was read byte by byte on a busy main thread).
-        let session = session
+        let session = session, responses = speaksResponses
         let report: @Sendable () -> Void = { [weak self] in Task { @MainActor in self?.onProgress?(.receiving) } }
-        let (status, result, errorText, retry) = try await Task.detached(priority: .userInitiated) {
-            try await Self.read(session: session, request: request, started: started, receiving: report)
-        }.value
+        // the body's bytes, upload time and connection (new or reused) in the log; the free line's actor-side calls
+        // (not the record reader's) also send them to the gateway with the next step
+        let timings = NetTimings(label: model, reports: Trial.isTrial(baseURL.absoluteString)
+                                 && request.value(forHTTPHeaderField: "X-Handsy-Role") == nil)
+        let reading = Task.detached(priority: .userInitiated) {
+            try await Self.read(session: session, request: request, started: started, responses: responses,
+                                timings: timings, receiving: report)
+        }
+        // A detached task is not cancelled with its caller: without this, Stop waited for a model that never
+        // answered until the request timed out ("Stopping…" for minutes on the test phone, 2026-12-07).
+        let (status, result, errorText, retry) = try await withTaskCancellationHandler {
+            try await reading.value
+        } onCancel: {
+            reading.cancel()
+        }
         retryAfter = retry
         return (status, result, errorText)
     }
 
     /// One request's answer: HTTP status, the parsed result (2xx), the error body otherwise, and Retry-After.
-    nonisolated static func read(session: URLSession, request: URLRequest, started: Double,
+    /// `responses`: the reply is the Responses API's stream (ChatGPT sign-in).
+    nonisolated static func read(session: URLSession, request: URLRequest, started: Double, responses: Bool,
+                                 timings: NetTimings? = nil,
                                  receiving: @Sendable () -> Void) async throws -> (Int, ChatResult?, String, Double?) {
-        let (bytes, response) = try await session.bytes(for: request)
+        let (bytes, response) = try await session.bytes(for: request, delegate: timings)
+        if responses, let http = response as? HTTPURLResponse {  // the plan's usage windows, on the main actor
+            Task { @MainActor in ChatGPTAuth.shared.noteLimits(http) }
+        }
         let retry = ((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After")).flatMap(Double.init)
         let responseSeconds = now() - started
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -454,7 +601,9 @@ struct LLMError: LocalizedError {
             for try await b in bytes { raw.append(b) }
             return (status, nil, String(decoding: raw, as: UTF8.self), retry)
         }
-        if !type.contains("text/event-stream") {  // a plain JSON answer
+        // The Codex endpoint has sent its stream with no Content-Type (#965): for it, the body's first line decides.
+        var sniffing = responses && !type.contains("text/event-stream") && !type.contains("json")
+        if !type.contains("text/event-stream") && !sniffing {  // a plain JSON answer
             var raw = Data()
             for try await b in bytes { raw.append(b) }
             var result = try Self.message(raw)
@@ -465,11 +614,34 @@ struct LLMError: LocalizedError {
         var result = ChatResult(text: "", firstToken: nil, total: 0)
         result.responseSeconds = responseSeconds
         var reportedReceiving = false, done = false
+        var plain: [String]?  // sniffed: not a stream, kept whole for JSON
         for try await line in bytes.lines {
+            if plain != nil { plain?.append(line); continue }
+            if sniffing {
+                let head = line.trimmingCharacters(in: .whitespaces)
+                if head.isEmpty { continue }
+                sniffing = false
+                if !["data:", "event:", "id:", "retry:", ":"].contains(where: head.hasPrefix) { plain = [line]; continue }
+            }
             guard line.hasPrefix("data:") else { continue }
             let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
             if payload == "[DONE]" { done = true; break }
             guard let json = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any] else { continue }
+            if responses {
+                let event = try Self.responsesEvent(json, into: &result)
+                if !reportedReceiving, !event.text.isEmpty || !event.reasoning.isEmpty {
+                    reportedReceiving = true
+                    receiving()
+                }
+                result.reasoningChars += event.reasoning.count
+                if !event.text.isEmpty {
+                    if result.firstToken == nil { result.firstToken = now() - started }
+                    result.text += event.text
+                    if result.firstDo == nil, StreamMarks.completeDoLine(result.text) { result.firstDo = now() - started }
+                }
+                if event.done { done = true; break }
+                continue
+            }
             try Self.checkError(json)
             if let tree = Self.tree(json) { result.tree = tree; continue }
             let choice = (json["choices"] as? [[String: Any]])?.first
@@ -485,6 +657,15 @@ struct LLMError: LocalizedError {
             if result.firstToken == nil { result.firstToken = now() - started }
             result.text += piece
             if result.firstDo == nil, StreamMarks.completeDoLine(result.text) { result.firstDo = now() - started }
+        }
+        if let plain {  // its error (or a reply in another shape) says what went wrong; anything else shows its start
+            let raw = Data(plain.joined(separator: "\n").utf8)
+            guard (try? JSONSerialization.jsonObject(with: raw)) is [String: Any] else {
+                throw LLMError(message: "unexpected reply (HTTP \(status), no stream): \(String(decoding: raw.prefix(200), as: UTF8.self))")
+            }
+            var answer = try Self.message(raw)
+            answer.responseSeconds = responseSeconds
+            return (status, answer, "", retry)
         }
         // A stream cut before its end (no [DONE], no finish_reason) is a lost reply, not a short one.
         guard done || result.finishReason != nil else {

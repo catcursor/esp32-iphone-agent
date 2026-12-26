@@ -9,13 +9,13 @@ enum Actions {
 
     /// Bookkeeping keys that are not part of the action itself.
     static let meta: Set<String> = ["t", "thought", "thought_zh", "think_s", "act_s", "shot", "_shot", "changed", "replay", "jev",
-                                     "landed", "again", "demo", "sure", "label", "detour", "slot", "keyOnly", "repaired"]
+                                     "landed", "again", "slide", "demo", "sure", "label", "detour", "slot", "keyOnly", "repaired"]
 
     /// action name -> argument names; numeric arguments are 0-1000 screen coordinates
     static let actions: [String: [String]] = [
         "tap": ["x", "y"], "swipe": ["x1", "y1", "x2", "y2"], "circle": ["x", "y", "r"], "path": ["points"],
         "type": ["text"], "clear": [], "key": ["combo"], "done": ["answer"], "fail": ["reason"], "confirm": ["reason"],
-        "home": [], "back": [], "wait": [], "open": ["app"],
+        "home": [], "back": [], "wait": [], "open": ["app"], "switch": [],
         "read": ["what"], "collect": ["what"], "find": ["text"], "each": ["text"], "note": ["text"], "progress": ["text"], "remember": ["text"], "learn": ["text"], "write": [],
         "tool": ["text"],  // tool <name> "query" (Tools.swift)
         "guide": ["text"],  // guide APP: that app's notes from the server (AppGuides.swift)
@@ -25,9 +25,25 @@ enum Actions {
     ]
     static let textArgs: Set<String> = ["text", "combo", "answer", "reason", "what", "app"]
     /// Actions that touch the screen.
-    static let gestures: Set<String> = ["tap", "swipe", "circle", "path", "type", "clear", "key", "home", "back", "open", "say"]
+    static let gestures: Set<String> = ["tap", "swipe", "circle", "path", "type", "clear", "key", "home", "back", "open", "say", "switch"]
     /// Actions that touch the notebook or memory, not the screen (AgentLoop+Memory).
     static let notebookActions: Set<String> = ["read", "note", "progress", "remember", "learn", "write", "tool", "guide", "file", "snap"]
+
+    /// "tap X Y twice": two clicks at one spot, the second where the first landed (a game's "tap twice", choose
+    /// then confirm). Kingdom Rush, 2026-11-26: the second of two taps was aimed again, landed 15 units off, and
+    /// neither the tower nor the wave call took.
+    static func twice(_ rest: String) -> Bool {
+        let r = rest.lowercased()
+        return r.contains("twice") || r.contains("double")
+    }
+
+    /// "tap X Y hold": press and hold about a second, then lift (a long press: a chat message's menu with 转发 /
+    /// Forward, an icon's quick actions). WeChat, 2026-11-26: with no long press the model tried a swipe of zero
+    /// length, nothing opened, and the run asked for help at step 8.
+    static func held(_ rest: String) -> Bool {
+        let r = rest.lowercased()
+        return r.contains("hold") || r.contains("long")
+    }
 
     /// One DO line, e.g. "tap 152 362" -> {"action": "tap", "x": 152, "y": 362}.
     static func parseCommand(_ line: String) throws -> JObject {
@@ -52,6 +68,23 @@ enum Actions {
             return action
         }
         let numbers = matches(#"-?\d+(?:\.\d+)?"#, in: rest).compactMap { Double($0) }.map { Int($0) }
+        if name == "wait", let n = numbers.first {  // wait 10: up to that long (WaitFor); wait 0: until a change
+            // wait 30 full: the whole 30 s (an ad's reward), not until the first change
+            let full = rest.lowercased().contains("full")
+            return WaitFor.seconds(n).map { full ? ["action": .str(name), "seconds": .num($0), "full": .bool(true)]
+                                                 : ["action": .str(name), "seconds": .num($0)] } ?? ["action": .str(name)]
+        }
+        // tap 发送: words without quotes and no numbers are the words too (Qwen wrote it so; the whole reply was taken
+        // as off-format and asked again, 5 s, in most runs of 2026-11-23)
+        if name == "tap", numbers.isEmpty {
+            let words = rest.replacingOccurrences(of: "precise", with: "", options: .caseInsensitive)
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'“”「」")))
+            if !words.isEmpty {
+                var action: JObject = ["action": .str(name), "text": .str(words)]
+                if rest.lowercased().hasSuffix("precise") { action["precise"] = .bool(true) }
+                return action
+            }
+        }
         if keys == ["points"] {
             guard numbers.count >= 4, numbers.count % 2 == 0 else {
                 throw ParseError(message: "path needs 2+ x y pairs: \(line.prefix(100))")
@@ -66,6 +99,8 @@ enum Actions {
         var action: JObject = ["action": .str(name)]
         for (k, n) in zip(keys, numbers) { action[k] = .int(n) }
         if name == "tap" && rest.lowercased().contains("precise") { action["precise"] = .bool(true) }
+        if name == "tap", Self.twice(rest) { action["count"] = .int(2) }
+        if name == "tap" || name == "swipe", Self.held(rest) { action["hold"] = .bool(true) }
         return action
     }
 
@@ -79,11 +114,64 @@ enum Actions {
             acts[0]["repaired"] = .bool(true)
             return acts
         }
-        var acts = try lines.map(parseCommand).prefix(6).map { $0 }
+        // the DO lines up to one that does not parse: one odd line no longer throws away the good ones before it
+        var acts: [JObject] = []
+        for line in lines.prefix(6) {
+            guard let act = try? parseCommand(line) else {
+                if acts.isEmpty { _ = try parseCommand(line) }  // the first one: its error says why
+                break
+            }
+            acts.append(act)
+        }
         guard !acts.isEmpty else { throw ParseError(message: "no DO line in reply: \(text.prefix(200))") }
-        acts = blindSafe(acts)
+        acts = blindSafe(WaitFor.fold(acts))
         acts[0] = JObject([("thought", .str(thought ?? "")), ("thought_zh", .str(zh ?? ""))]).merging(acts[0])
+        // a bare `DO: fail` or `DO: done` told the user nothing (2026-11-26: 汽水音乐 not installed, the reason only
+        // in THINK; 你好明天 written, done with no answer): the model's own words go in
+        for (name, key) in [("fail", "reason"), ("done", "answer")] {
+            // an answer over several lines (a list): the lines after the DO line are part of it. Only the first was
+            // kept, "共有 2 个常规列表：" with the lists cut off (2026-11-27, case 13)
+            if let i = acts.firstIndex(where: { $0["action"]?.str == name }), let first = acts[i][key]?.str, !first.isEmpty,
+               let more = continuation(after: name, in: text) {
+                acts[i][key] = .str(first + "\n" + more)
+            }
+            if let i = acts.firstIndex(where: { $0["action"]?.str == name }), (acts[i][key]?.str ?? "").isEmpty,
+               let why = [zh, thought].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+                acts[i][key] = .str(why)
+            }
+        }
+        // a done whose answer says the goal could not be done is a fail: the run counted as succeeded while it said
+        // the account button could not be tapped and the apps would not open (2026-11-27, cc19dc69)
+        if let i = acts.firstIndex(where: { $0["action"]?.str == "done" }), couldNot(acts[i]["answer"]?.str ?? "") {
+            var failed = acts[i]
+            failed["action"] = .str("fail")
+            failed["reason"] = failed["answer"]
+            failed["answer"] = nil
+            acts[i] = failed
+        }
         return acts
+    }
+
+    /// The answer says the agent itself could not do the goal (not a fact it found, like "this item can't be returned").
+    static func couldNot(_ answer: String) -> Bool {
+        let a = answer.lowercased()
+        return ["我无法", "无法完成", "未能完成", "没能完成", "没法完成", "不能完成", "无法打开", "打不开", "无法继续", "未能继续", "没能继续",
+                "i couldn't", "i could not", "i was unable", "i'm unable", "i am unable", "unable to complete",
+                "could not complete", "couldn't complete"].contains { a.contains($0) }
+    }
+
+    /// The lines after the first `DO: <name> …` line up to the next THINK/DO/PLAN/ZH line, trimmed; nil if none.
+    static func continuation(after name: String, in text: String) -> String? {
+        let lines = text.components(separatedBy: "\n")
+        let tag = try! NSRegularExpression(pattern: #"^\s*(THINK|DO|PLAN|ZH)\s*[:：]"#, options: [.caseInsensitive])
+        func tagged(_ s: String) -> Bool { tag.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil }
+        let head = try! NSRegularExpression(pattern: #"^\s*DO\s*[:：]\s*"# + NSRegularExpression.escapedPattern(for: name) + #"\b"#,
+                                            options: [.caseInsensitive])
+        guard let at = lines.firstIndex(where: { head.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil })
+        else { return nil }
+        let rest = lines[(at + 1)...].prefix { !tagged($0) }.joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return rest.isEmpty ? nil : rest
     }
 
     /// The part of a batch that can run without a new look. `done` only counts on its own: after other actions the
@@ -94,6 +182,11 @@ enum Actions {
     /// in a row toggled back to pinyin and left the English text as an unconfirmed pinyin string).
     /// Actions that only write (the screen, the notebook, a file): a done after them still sees what the model saw.
     static let screenless: Set<String?> = ["note", "progress", "remember", "learn", "file", "snap"]
+
+    /// The reply ends the run with a done and sends nothing before it (only screenless writes may come first).
+    static func onlyDone(_ acts: [JObject]) -> Bool {
+        acts.last?["action"]?.str == "done" && acts.dropLast().allSatisfy { screenless.contains($0["action"]?.str) }
+    }
 
     static func blindSafe(_ acts: [JObject]) -> [JObject] {
         let ending: Set<String?> = ["done", "fail", "confirm", "write", "say", "collect", "find", "each"]  // after say: listen
@@ -108,7 +201,15 @@ enum Actions {
                 break
             }
             // `read` and `snap` copy the screen the model looked at: only before any gesture
-            if !out.isEmpty && (ending.contains(name) || name == "read" || name == "snap" || typed && name != "key") { break }
+            if !out.isEmpty && (ending.contains(name) || name == "read" || name == "snap" || typed && name != "key") {
+                // "tap X, done" from one look: the done is cut, but kept on the one gesture (HeldDone.cutField): when
+                // the tap changes nothing, the run ends with it at once instead of asking the model for the same done
+                if name == "done", out.filter({ gestures.contains($0["action"]?.str ?? "") }).count == 1,
+                   let last = out.indices.last, gestures.contains(out[last]["action"]?.str ?? "") {
+                    out[last][HeldDone.cutField] = .str(a["answer"]?.str ?? "")
+                }
+                break
+            }
             out.append(a)
             if ending.contains(name) || name == "open" || isKeyboardSwitch(a) { break }
             typed = typed || name == "type"
@@ -211,7 +312,7 @@ private func pointerPathOnScreen(_ act: JObject) -> [CGPoint] {
     case "path": return points(act).map { f($0.x, $0.y) }
     case "circle": return [f(n("x") + n("r"), n("y"))]
     case "home": return [CGPoint(x: 0.5, y: 0.995), CGPoint(x: 0.5, y: 0.6)]
-    case "back": return [CGPoint(x: 0.005, y: 0.45), CGPoint(x: 0.6, y: 0.45)]
+    case "back": return [CGPoint(x: 0.005, y: Pointer.backY), CGPoint(x: 0.6, y: Pointer.backY)]
     default: return []
     }
 }

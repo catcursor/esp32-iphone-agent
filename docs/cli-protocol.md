@@ -17,8 +17,11 @@ application layer.
 ## Discovery
 The board advertises (legacy PDUs, connectable) under one of two identities at a time:
 - the app's: the board's public address, service `...0000` (docs/ble-protocol.md).
-- the CLI's: a random static address picked at every boot, service `...0010`, same name `ESP32 Agent XXXX`.
-  No central can hold a bond for an address that changes every boot, so the OS never tries to encrypt.
+- the CLI's: a random static address derived from the board's Bluetooth MAC (the same every boot, so a computer lists
+  the board once), service `...0010`, same name `ESP32 Agent XXXX`. Nothing on `...0010` needs link encryption, so
+  the OS never asks to pair; the link is secured in the application layer below. On this identity the
+  board hides its keyboard (HID) service from every request (firmware 0.2.13), since macOS asks to pair with any HID
+  device it finds.
 
 With the app connected it advertises the CLI's (which then gets `owner app`, busy); with the CLI connected, the app's
 (the app can always take over); with neither, they take turns, the app's 750 ms and the CLI's 250 ms of each second.
@@ -89,10 +92,14 @@ handled like a video seq gap (wait for the next IDR/CONFIG), one in `A` loses th
 
 Plaintext:
 - `C`: `'c'` + one command line `<id> <command>`, exactly the app's command set (docs/ble-protocol.md). `stream on|off`
-  and `snap` act on the CLI's own video, independent of the app's.
+  and `snap` act on the CLI's own video, independent of the app's. `stream on at <ms>` (the CLI only): see
+  [Resuming the video](#resuming-the-video).
 - `B`: `'r'` + reply line `<id> ok…|<id> err…` (only replies to the CLI's own commands), or `'s'` + status JSON
   (once a second; the compact form when the full one does not fit). Both statuses carry `owner`
-  (`app`, `cli` or `none`: who drives the phone); the CLI's has `busy` too (1 while the app's link is up).
+  (`app`, `cli` or `none`: who drives the phone); the CLI's has `busy` too (1 while the app's link is up), and
+  `vage` (ms since the board's last frame from AirPlay; newer firmware keeps it in the compact form too). `fz` only
+  means the board's GOP buffer overflowed: a sender that stops sending leaves it 0, so the CLI calls the video stale when
+  `vage` shows no frame since a pointer move 4 s ago. Without `vage` (older firmware) staleness is unknown.
 - `V`: one video chunk exactly as on the app's `video` characteristic: `[seq u16 LE][flags u8][payload]`.
 - `A`: one phone audio record as on the app's Wi-Fi link (docs/ble-protocol.md, "Wi-Fi audio"), its own seq.
 
@@ -119,7 +126,7 @@ and BLE stays connected as the way back.
 - **Moving.** The CLI learns the IP from the status (`net` `ap`/`sta`, `ip`), opens a session on TCP, and sends
   `stream on` on it. A session's first DATA frame on a new link takes over from the same client's session on the
   other link: the old one stops (no replies, status or video), its link stays up. Video starts over from the GOP's
-  IDR. Another client's session can't take over. When the TCP link drops, the CLI opens a new session on its BLE
+  IDR, or goes on from the CLI's last unit with `stream on at` (below). Another client's session can't take over. When the TCP link drops, the CLI opens a new session on its BLE
   link; after a failed try it waits 10 s, doubling up to a minute.
 - **`net`** (CLI only) returns the board's Wi-Fi mode, SSID and IP. An explicit `net hotspot-password`
   request returns the board-generated password when the hotspot is active. `net {"mode":"ap"}` or
@@ -129,6 +136,23 @@ and BLE stays connected as the way back.
   status): only that phone mirrors to it. `own` shows it, `own IP` sets it (a CLI-only setup on a home network can
   lock the board to its iPhone this way), `own off` forgets it.
 - `ESP32AGENT_TRANSPORT=ble` (or `esp32agent net via ble`) keeps the session on BLE.
+
+## USB link
+A computer the board is plugged into by USB (the web Playground over Web Serial) uses the board's USB serial port
+(firmware 0.2.14). About 750 KB/s against Bluetooth's ~16 KB/s, so a late joiner gets the video it missed in seconds.
+- **Records** `[0xA5 0x5A][u16 LE length][frame]` carry the frames above, unchanged: up to 1460 bytes from the board,
+  600 to it. A record starts only at the beginning of a line; anything else is a text line, so the plain serial
+  commands (`0 status` and the like) keep working when no session is up. While a session is up the board prints no
+  log lines on the port.
+- **Open at any baud rate except 1200** (a USB CDC port ignores it; 1200 restarts the board into its download mode).
+- **PAIR needs no pairing window** on USB: whoever plugged the board in is near it. HELLO/WELCOME as over BLE.
+- **Input mode.** In Bluetooth input mode the board's USB offers only the serial port (no mouse or keyboard to this
+  computer). In USB input mode the USB link refuses mouse and keyboard commands with `err switch the board to
+  Bluetooth input first (hidmode ble)`; `hidmode ble` is allowed and restarts the board into Bluetooth input. The
+  USB product id stays 0x841F in both modes.
+- **Session end.** Closing the port ends the session. When the board drops it (the app took the board) it sends an
+  error frame `session dropped` first, since the port stays open; the status sent before says why (`owner` `app`).
+  The CLI's status has `link` `via` `usb`.
 
 ## Sharing the phone with the app
 One side drives the phone at a time, and the app wins (`hardware/hid_bridge/src/hid/arbiter.h`). The app runs
@@ -142,6 +166,55 @@ unchanged and never sees a new error.
 - **Settings stay the app's.** `res fps txpower coex app log unpair` answer `err not available from the CLI`
   (`net` is allowed: the Wi-Fi link needs it).
 - **Video.** The CLI's video runs on its own task and buffers; it only runs while the CLI owns the board.
+  While the app is idle (owner `none`) and a computer is linked on the CLI's identity, the app's BLE video
+  pauses (its link may be one iOS keeps up for a killed app); the app's next real command resumes it from the
+  IDR. Until a computer's session is up, video keeps a small share of the radio so PAIR/HELLO get through.
 - **Intents** stay in the app: what the CLI does is not recorded there.
 
+
+## Android screen
+An Android phone doesn't mirror to the board, so the Manina Android app shares its screen with the CLI over the LAN
+(Settings › Board › Share screen with the computer; `android/…/service/ShareService.kt`, `share/`). No firmware change:
+the board only relays the offer, using the existing `heard` commands.
+- **Offer.** Per sharing session the app makes a random 16-byte `S` and opens a TCP port, then sends the board
+  `heard manina-screen/1 <ip:port>[,<ip:port>…] <S hex>` over its bonded link (again every 40 s while no CLI is
+  connected: the board keeps `heard` lines 60 s). `heard` and `hear` don't count as the app using the phone. The
+  CLI reads the newest offer with `heard` over its own session and leaves it out of `listen`. Only a client paired
+  with the board (holding a `K`) can read `S`; the app itself never learns any `K`.
+- **Records** `[u32 LE length][frame]` (at most 32 MiB; zero length: keepalive).
+```
+HELLO    0x21  c_nonce[16]                                  # CLI → phone
+WELCOME  0xA1  a_nonce[16] mac[16]                          # phone proves S
+mac   = HMAC-SHA256(S, "screen-welcome" || c_nonce || a_nonce)[0:16]
+okm   = HKDF-SHA256(ikm=S, salt=c_nonce || a_nonce, info="manina-screen-session-v1", L=32)
+k_c2a = okm[0:16]   k_a2c = okm[16:32]
+DATA  0x10  ctr u32 LE, ciphertext, tag[12]                 # as above; stream 'C' CLI → phone, 'P' phone → CLI
+```
+  The CLI proves `S` with its first DATA frame (`'h'` + `{"cli":"esp32agent X"}`); until it decrypts the phone sends
+  nothing. Counters start at 1 and grow by exactly 1 (TCP loses nothing): anything else ends the link.
+- **Messages.** CLI: `'h'` hello, `'p'` ping every 2 s (the phone drops a link quiet for 6 s). Phone: `'s'` status
+  `{"w","h","rot","pointer":"abs"|"mouse"}` first; `'v'` frame `captured u64 LE (phone ms), rotation u8, JPEG` whenever
+  the screen changed; `'n'` tick `now u64 LE` 4 times a second while it didn't (the last frame is still the screen:
+  the CLI's settle and fresh-frame waits work as with AirPlay); `'e'` reason, then close (`busy: …` when the app
+  starts a task or a recording, which always stops the sharing first). One CLI at a time: a new one replaces the old.
+- **Taps** go through the board as before. `pointer` `abs`: the CLI sends `abs X Y` (0-32767 in the display's natural
+  orientation, turned back from `rotation`) then `click`; swipes glide `abs X Y 400` with the pen pressed. `mouse`
+  (old kernels): the relative pointer, calibrated and aimed on these frames. Home is `key cmd+enter`.
+
+Test vectors: `cli/testdata/screen_vectors.json` (checked by `go test ./cli/...` and the app's `ScreenProtoTest`).
+
 Test vectors: `cli/testdata/vectors.json` (checked by `hardware/tests` and `go test ./cli/...`).
+
+## Resuming the video
+After the GOP fills (a still screen gets an IDR every few minutes or less), starting over from its IDR is no longer
+possible: the screen stays frozen until Screen Mirroring restarts. So the CLI keeps its decoder across sessions and
+turns its video on with `stream on at <ms>`, `<ms>` the board timestamp of the last unit its decoder got (`0`: none,
+start from the IDR).
+- The board goes on right after that unit, in the GOP or in the tail past a full GOP (as for the app's
+  `hello <token> at <ms>`), and flags it RESUME. If that unit is gone, it starts over from the IDR.
+- For a session that sent `stream on at`, a failed video send is retried from the same unit, flagged RESUME,
+  instead of starting over from the IDR.
+- The CLI takes a RESUME unit after a gap without waiting for an IDR, and drops units its decoder already has (by
+  timestamp): what the board sends again after a reconnect or a retry. If units went missing and nothing went on
+  for a second, it sends `stream on at` again.
+- A firmware without it answers `err usage`: the CLI sends `stream on`, as before.

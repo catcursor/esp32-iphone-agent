@@ -5,9 +5,11 @@ struct ModelSelectionView: View {
     @Binding var selection: String
     let allowsDefault: Bool
     var onChoose: ((String) -> Void)? = nil
+    var forPlanner = false
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
     @State private var customID = ""
+    @State private var customOpen = false
 
     static let routers: Set<String> = ["openrouter/free", "openrouter/auto"]
 
@@ -39,21 +41,21 @@ struct ModelSelectionView: View {
                 if allowsDefault && search.isEmpty {
                     Button("Use Default") { choose("") }
                 }
-                DisclosureGroup("Custom model") {
+                DisclosureGroup("Custom model", isExpanded: $customOpen) {
                     TextField("Model ID", text: $customID)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                     Button("Use Model ID") { choose(customID.trimmingCharacters(in: .whitespacesAndNewlines)) }
                         .disabled(customID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 if !tested.isEmpty {
-                    Section("Tested") {
-                        ForEach(tested, id: \.id) { row($0.id, recommended: $0.recommended) }
+                    HeaderSection("Tested") {
+                        ForEach(tested, id: \.id) { row($0.id, recommended: forPlanner ? $0.forPlanner : $0.recommended) }
                     }
                 }
                 if settings.provider == .openRouter {
                     openRouterSections(visible)
                 } else if !visible.isEmpty {
-                    Section("Models") {
+                    HeaderSection("Models") {
                         ForEach(visible, id: \.self) { id in row(id) }
                     }
                 }
@@ -61,9 +63,9 @@ struct ModelSelectionView: View {
                     ProgressView("Loading models…")
                 } else if visible.isEmpty && tested.isEmpty {
                     if search.isEmpty {
-                        ContentUnavailableView("No models loaded", systemImage: "list.bullet",
+                        UnavailableView("No models loaded", systemImage: "list.bullet",
                                                description: Text("Refresh the list or enter a model ID below."))
-                    } else { ContentUnavailableView.search(text: search) }
+                    } else { EmptySearch(text: search) }
                 }
                 if let error = settings.modelsError {
                     Text(verbatim: error).font(.footnote).foregroundStyle(.secondary)
@@ -84,9 +86,9 @@ struct ModelSelectionView: View {
                     .disabled(settings.loadingModels || !settings.isConfigured)
                 }
             }
-            .task {
-                if settings.models.isEmpty && !settings.loadingModels { await settings.loadModels() }
-            }
+            .task { await settings.loadModelsIfNeeded() }
+            // no list (failed or empty): the ID field is open, so the model can still be entered (#172)
+            .onValueChange(of: settings.modelsError, initial: true) { _, error in if error != nil { customOpen = true } }
         }
     }
 
@@ -97,14 +99,14 @@ struct ModelSelectionView: View {
         let paid = visible.filter { !free.contains($0) }
             .sorted { ($0 == "openrouter/auto" ? 0 : 1, $0) < ($1 == "openrouter/auto" ? 0 : 1, $1) }
         if !free.isEmpty {
-            Section {
+            HeaderSection {
                 ForEach(free, id: \.self) { id in row(id) }
             } header: { Text("Free") } footer: {
                 Text("Free models are rate-limited (about 20 requests a minute, 50 a day) and often busy; a run takes 20–40 requests, so runs can be slow or stop partway. Automatic picks a free vision model for each request.")
             }
         }
         if !paid.isEmpty {
-            Section {
+            HeaderSection {
                 ForEach(paid, id: \.self) { id in row(id) }
             } header: { Text(verbatim: "OpenRouter") } footer: {
                 Text("Billed to your OpenRouter credits. Vision models only.")

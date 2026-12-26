@@ -55,9 +55,10 @@ func LocateBack(before, after, back image.Image, near Point, shift float64, reac
 		return Point{}, false
 	}
 	if back != nil && back.Bounds().Size() != before.Bounds().Size() {
-		back = nil
+		return Point{}, false
 	}
 	a, b := ToGray(before), ToGray(after)
+	const threshold = 6
 	var c *Gray
 	if back != nil {
 		g := ToGray(back)
@@ -71,17 +72,22 @@ func LocateBack(before, after, back image.Image, near Point, shift float64, reac
 	if right <= left || bottom <= top {
 		return Point{}, false
 	}
+	dx := int(shift * fw)
 	var pts [][2]int
 	for y := top; y < bottom; y++ {
 		for x := left; x < right; x++ {
 			i := y*w + x
-			out := int(a.Px[i]) - int(b.Px[i])
-			if out > -7 && out < 7 {
+			if d := int(a.Px[i]) - int(b.Px[i]); d <= threshold && d >= -threshold {
 				continue
 			}
 			if c != nil {
-				back := int(c.Px[i]) - int(b.Px[i])
-				if out*back <= 0 || (back > -7 && back < 7) {
+				if d := int(c.Px[i]) - int(b.Px[i]); d <= threshold && d >= -threshold {
+					continue // not moved back
+				}
+				if d := int(c.Px[i]) - int(a.Px[i]); d > threshold || d < -threshold {
+					continue // changed on its own
+				}
+				if !followsNudge(a, b, x, y, dx) {
 					continue
 				}
 			}
@@ -197,6 +203,26 @@ func fitNudgedCircle(a, b Gray, points [][2]int, shift float64) (Point, bool) {
 		bestX += bestD
 	}
 	return Point{float64(bestX) / float64(a.W), float64(bestY) / float64(a.H)}, true
+}
+
+// A horizontal translation carries the old color forward and brings the new one from
+// behind. Compare both directions so a blinking patch cannot win by area alone.
+// The actual distance varies with tracking speed, especially before the fit is known.
+func followsNudge(a, b Gray, x, y, dx int) bool {
+	i := y*a.W + x
+	diff := func(v, w uint8) int { return max(int(v)-int(w), int(w)-int(v)) }
+	change := diff(a.Px[i], b.Px[i])
+	for _, d := range [...]int{dx, dx / 2, dx * 3 / 2} {
+		if x-d < 0 || x+d < 0 || x-d >= a.W || x+d >= a.W {
+			continue
+		}
+		forward := diff(a.Px[i], b.Px[i+d]) + diff(b.Px[i], a.Px[i-d])
+		reverse := diff(a.Px[i], b.Px[i-d]) + diff(b.Px[i], a.Px[i+d])
+		if forward < change && forward*2 < reverse {
+			return true
+		}
+	}
+	return false
 }
 
 // biggestBlob keeps the changed pixels of the largest spot: pixels in cells of size cell, cells touching (8-way)

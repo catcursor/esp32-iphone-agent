@@ -2,6 +2,12 @@
   "name": "@catcursor/esp32agent",
   "version": "0.3.0",
   "mcpName": "io.github.catcursor/esp32agent",
+  "binaryVersion": "0.3.0",
+  "binarySha256": {
+    "esp32agent_darwin_arm64.tar.gz": "76f54db5d12d0fb85efd457b25376752ac3ff46b98e0606ea1ad190718c3f9b3",
+    "esp32agent_linux_amd64.tar.gz": "90000efd182f138e681b0b66bdf2f8b3fada40cad4b6278d41ea5879414498d9",
+    "esp32agent_windows_amd64.zip": "1a036d07d934afd837eee454c94ce69970567fd1d165d60318a8f720a16e8f26"
+  },
   "description": "See and drive an iPhone through an ESP32 Agent board over Bluetooth or Wi-Fi (CLI + MCP server for coding agents)",
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/catcursor/esp32-iphone-agent.git", "directory": "cli/npm" },

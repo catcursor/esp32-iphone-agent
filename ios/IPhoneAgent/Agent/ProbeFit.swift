@@ -93,6 +93,22 @@ struct ScreenGeometry: Codable, Equatable {
 }
 
 /// This device's screen, read at runtime (iPhone or iPad, current interface orientation).
+/// iPad: the mirrored picture is the screen turned a quarter: a portrait UI sent in a landscape frame (or the other
+/// way round) that fills it, with no black bars. Taps placed on such a picture land in the wrong places, so the run
+/// does not start; the user turns the iPad (rotation lock off) and the stream comes upright again.
+enum FrameTurn {
+    /// The frame's shape is the screen's turned a quarter: one is portrait, the other landscape, and the frame's
+    /// aspect is the inverse of the screen's (within the two shapes' rounding).
+    static func sideways(_ g: ScreenGeometry) -> Bool {
+        guard g.screenAspect > 0, g.frameAspect > 0, (g.screenAspect < 1) != (g.frameAspect < 1) else { return false }
+        return abs(g.frameAspect * g.screenAspect - 1) < 2 * Letterbox.tolerance
+    }
+
+    static var reason: String {
+        String(localized: "The iPad's mirrored picture is sideways, so taps would miss. Turn off Rotation Lock in Control Center, turn the iPad once, then start again.")
+    }
+}
+
 @MainActor enum DeviceScreen {
     /// The app's own window. On iPad never an external-display scene: iPadOS attached one for a 720x720 AirPlay
     /// display (2026-10-28), and while the app was in the background `scenes.first` picked it, so the screen read
@@ -108,6 +124,9 @@ struct ScreenGeometry: Codable, Equatable {
     static var scale: CGFloat { scene?.screen.scale ?? 3 }
     static var aspect: Double { size.height > 0 ? size.width / size.height : 9 / 19.5 }
     static var foreground: Bool { UIApplication.shared.applicationState == .active }
+    /// The app's scene phase is active (set by IPhoneAgentApp). Notification Center pulled over the app on iPad makes
+    /// it inactive while `foreground` (and a scan of the connected scenes) still read active (iPad Air M3, 2026-11-20).
+    static var sceneActive = true
     /// The Dynamic Island's touch area in 0-1000 screen units; nil on an iPhone without one.
     static var island: CGRect? {
         guard let window = scene?.windows.first else { return nil }

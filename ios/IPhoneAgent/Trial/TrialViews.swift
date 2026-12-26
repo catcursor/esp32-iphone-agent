@@ -7,7 +7,7 @@ struct TrialSection: View {
     let dismiss: DismissAction
 
     var body: some View {
-        Section {
+        HeaderSection {
             Button {
                 settings.selectedProvider = .handsyTrial
                 dismiss()
@@ -30,6 +30,7 @@ struct TrialSection: View {
 struct TrialPanel: View {
     @ObservedObject private var trial = Trial.shared
     @State private var key = Trial.shared.key
+    private var keyText: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s) {
@@ -37,16 +38,16 @@ struct TrialPanel: View {
                 Text(verbatim: "Manina AI").font(.headline)
                 Spacer()
                 if trial.keyed { StatusBadge(text: "Key", symbol: "key.fill", emphasized: true) } else { TrialBadge(status: trial.status) }
-                Button { Task { _ = await trial.refresh() } } label: { Image(systemName: "arrow.clockwise") }
+                Button { Task { await trial.probeRegion(); _ = await trial.refresh() } } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.borderless).accessibilityLabel("Check again")
             }
-            Text("Free to try with limited capacity: up to 3 minutes per run, a few runs per phone. When it's busy, try again in a minute or add your own model.")
+            Text("Free to try with limited capacity: up to 200 runs per phone a day, each up to 4 hours (30 minutes while others wait in line). When it's busy, try again in a minute or add your own model.")
                 .font(.footnote).foregroundStyle(.secondary)
-            SecureField("Manina AI key", text: $key, prompt: Text("Manina AI key (optional)"))
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                .onChange(of: key) { _, new in trial.setKey(new) }
-            Text("With a Manina AI key, runs use your plan instead of the free runs.")
-                .font(.footnote).foregroundStyle(.secondary)
+            if let route = trial.route {  // the region picked by latency (GatewayRouter)
+                Label { Text("Server: \(route)") } icon: { Image(systemName: "network") }
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            if Trial.keysOffered { keyField }
             #if HANDSY_STORE
             HandsyStoreEntry()
             #endif
@@ -54,6 +55,22 @@ struct TrialPanel: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, Space.s)
         .task { _ = await trial.refresh() }
+    }
+
+    @ViewBuilder private var keyField: some View {
+        SecureField("Manina AI key", text: $key, prompt: Text("Manina AI key (optional)"))
+            .textInputAutocapitalization(.never).autocorrectionDisabled()
+            .onValueChange(of: key) { _, new in
+                // only a whole key is saved: half a key or other text keeps the free line
+                let value = new.trimmingCharacters(in: .whitespacesAndNewlines)
+                if value.isEmpty || Trial.looksLikeKey(value) { trial.setKey(value) }
+            }
+        if !keyText.isEmpty && !Trial.looksLikeKey(keyText) {
+            Text("This isn't a Manina AI key (it starts with hsk_live_). Runs use the free line until a key is filled in.")
+                .font(.footnote).foregroundStyle(Palette.stop)
+        }
+        Text("With a Manina AI key, runs use your plan instead of the free runs.")
+            .font(.footnote).foregroundStyle(.secondary)
     }
 }
 
@@ -75,7 +92,7 @@ struct TrialBadge: View {
 /// What the AI consent sheet adds for the free line: runs are recorded, and where they are processed.
 struct TrialConsentSections: View {
     var body: some View {
-        Section("Recorded") {
+        HeaderSection("Recorded") {
             Label("Each run on Manina AI Free (task, screenshots, replies, timing) is saved privately to fix problems and improve Manina AI", systemImage: "externaldrive")
             Label("Processed and kept on infrastructure operated by or on behalf of Holomix, Inc.", systemImage: "globe.asia.australia")
             Label("To decide simple steps faster, a step's screenshot, your task and the plan may go to TypeSafe, a service provider", systemImage: "bolt")
@@ -93,8 +110,8 @@ struct TrialRecordsSection: View {
     var body: some View {
         if Trial.available {
             let id = Trial.shared.installationID
-            Section {
-                LabeledContent("Installation ID") {
+            HeaderSection {
+                Labeled("Installation ID") {
                     Text(verbatim: id).font(.caption.monospaced()).textSelection(.enabled)
                 }
                 if let url = Self.mail(id) { Link("Ask to Delete My Records", destination: url) }

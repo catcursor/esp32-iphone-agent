@@ -13,15 +13,15 @@ struct ToolsView: View {
 
     var body: some View {
         Form {
-            Section {
-                ForEach(store.all) { tool in
+            HeaderSection {
+                ForEach(shown) { tool in
                     ToolRow(tool: tool, store: store, keyed: trial.keyed) { editing = tool }
                 }
                 .onDelete(perform: delete)
             } footer: {
                 Text("Before acting, the agent can look up what the task names, such as a product, a brand or a place, so a misspelt name or a product that doesn't exist doesn't send it scrolling.")
             }
-            Section {
+            HeaderSection {
                 Button(action: startImport) { Label("Import Tools…", systemImage: "square.and.arrow.down") }
                 if !store.imported.isEmpty {
                     ShareLink(item: ToolsFile(data: store.export()), preview: SharePreview("Manina AI Tools")) {
@@ -55,7 +55,7 @@ struct ToolsView: View {
     /// The tool file format, on manina.ai's docs (the Chinese page on a Chinese iPhone).
     private var docsURL: URL {
         let zh = locale.language.languageCode == .chinese
-        return URL(string: zh ? "https://manina.ai/zh/docs/tools" : "https://manina.ai/docs/tools")!
+        return URL(string: zh ? "https://manina.ai/zh/docs/tools?from=app" : "https://manina.ai/docs/tools?from=app")!
     }
 
     private func startImport() { importing = true }
@@ -68,8 +68,12 @@ struct ToolsView: View {
         importError = store.add(json: data)
     }
 
+    /// The key-only Manina AI search is listed only where keys exist (Trial.keysOffered).
+    private var shown: [ToolSpec] { store.all.filter { Trial.keysOffered || $0.builtin != "handsy" } }
+
     private func delete(_ offsets: IndexSet) {
-        for i in offsets where store.all[i].builtin == nil { store.remove(store.all[i].id) }
+        let tools = shown
+        for i in offsets where tools[i].builtin == nil { store.remove(tools[i].id) }
     }
 }
 
@@ -92,6 +96,7 @@ private struct ToolRow: View {
             }
         }
         .tint(Palette.accent)
+        .disabled(tool.builtin == "handsy" && !keyed)  // the switch is kept, but not in use without a key
         .swipeActions(edge: .leading) {
             if tool.needsKey { Button("Key", systemImage: "key", action: edit).tint(.gray) }
         }
@@ -125,7 +130,7 @@ private struct ToolKeySheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
+                HeaderSection {
                     SecureField("API key", text: $key)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                 } footer: {

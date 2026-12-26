@@ -60,9 +60,11 @@ func locateOnFrame(ctx context.Context, frame image.Image, req Request) (image.P
 
 type mirroredFrame struct {
 	image.Image
-	boardTS   uint32
-	session   int
-	atCapture FrameFreshness
+	boardTS      uint32
+	phone        *phoneLink
+	phoneCapture time.Time
+	session      int
+	atCapture    FrameFreshness
 }
 
 const pointerCatchupWait = 12 * time.Second
@@ -76,6 +78,13 @@ func (f mirroredFrame) freshness(c *Conn) FrameFreshness {
 }
 
 func (f mirroredFrame) freshnessLocked(c *Conn) FrameFreshness {
+	if f.phone != nil {
+		// Android ticks confirm that an unchanged frame is still on screen.
+		if f.phone != c.share || f.session != c.links || c.frame == nil || f.Image != c.frame || !f.phoneCapture.After(c.lastInput) {
+			return FrameFreshness{Status: "unconfirmed", Reason: "waiting for the phone to confirm the displayed frame"}
+		}
+		return FrameFreshness{Status: "current"}
+	}
 	_, hasBoardClock := c.status["up"].(float64)
 	var captured time.Time
 	if hasBoardClock && c.offset != nil && f.boardTS != 0 {
@@ -102,7 +111,7 @@ func (s *Server) currentFrame(ctx context.Context, c *Conn) (mirroredFrame, erro
 // may still be replaying minutes of old video, and a genuinely still phone
 // may have captured its most recent frame minutes ago.
 func (c *Conn) snapshotLocked() mirroredFrame {
-	f := mirroredFrame{Image: c.frame, boardTS: c.captureTS, session: c.links}
+	f := mirroredFrame{Image: c.frame, boardTS: c.captureTS, session: c.links, phone: c.share, phoneCapture: c.captured}
 	const toleranceMS = 250
 	if c.via == "wifi" && !c.haveBoardVideo {
 		f.atCapture = FrameFreshness{Status: "unconfirmed", Reason: "waiting for the board to report its latest captured frame"}
@@ -217,7 +226,7 @@ func (s *Server) locatedTap(ctx context.Context, c *Conn, req Request) Response 
 			return fail(err)
 		}
 		s.recordShot(frame, frame.Bounds().Dx(), frame.Bounds().Dy())
-		tap := Request{Cmd: "tap", Device: c.ID, Pts: []float64{float64(point.X), float64(point.Y)}, Aim: req.Aim, Count: req.Count}
+		tap := Request{Cmd: "tap", Device: c.ID, Pts: []float64{float64(point.X), float64(point.Y)}, Aim: req.Aim, Strict: req.Strict, Count: req.Count}
 		if !c.pointerChecked() {
 			return fail(errors.New("screen or session changed during lookup; retry on the current screen"))
 		}

@@ -4,14 +4,32 @@ import Foundation
 @MainActor protocol Gestures: AnyObject {
     var device: HIDDevice { get }
     func tap(_ x: Double, _ y: Double, aim: Bool) async throws
+    /// One more click where the pointer is, for a second tap at the same spot: no move, no aim.
+    func clickAgain() async throws
+    /// One more press where the pointer is, with a slide while down (iOS 16 alert buttons ignore a still click).
+    func slideClick() async throws
+    /// Press at (x, y), hold about a second, lift: a long press.
+    func longPress(_ x: Double, _ y: Double) async throws
+    /// Press, stand still a moment, then move while pressed: picks the thing up (an icon, a list row, a text handle).
+    func pressDrag(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double) async throws
+    /// The app used before this one, in front (the home bar flicked sideways).
+    func switchApp() async throws
     func swipe(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double, hold: Bool) async throws
     func drag(_ points: [CGPoint], hold: Bool) async throws
     /// nil: all of it went in; else what did not (Pointer.type).
     func type(_ text: String) async throws -> String?
+    /// `type`, with what is left to paste when the pinyin keyboard could not give a word (HanTyper.Stop.rest).
+    func typeStop(_ text: String) async throws -> HanTyper.Stop?
+    /// `type` through the Manina keyboard (Pointer+Manina); nil when it can't be tried (the old way follows).
+    func typeThroughManina(_ text: String) async throws -> ManinaTyper.Outcome?
+    /// The Manina keyboard can take the agent's text here: `type` enters any script (the model is told so).
+    var typesAnyScript: Bool { get }
     func key(_ combo: String) async throws
     func clearField() async throws -> String?  // nil: the focused field is empty (FieldClearer)
     /// again: the previous step was Home too and changed little (Pointer.goHome).
     func goHome(again: Bool) async throws
+    /// The last goHome stayed in the app (Pointer.checkedHome); false = left it, or nothing could tell.
+    var homeMissed: Bool { get }
     /// The Home key alone, never a flick after it.
     func homeKey() async throws
     func openApp(_ name: String) async throws -> OpenResult
@@ -29,6 +47,11 @@ extension Gestures {
     func landing(_ x: Double, _ y: Double) async -> CGPoint? { nil }  // fakes and boards that can't see the pointer
     func pointerSeen(near p: CGPoint) async -> Bool? { nil }
     func homeKey() async throws { try await goHome(again: false) }  // fakes
+    var homeMissed: Bool { false }  // fakes
+    func typeStop(_ text: String) async throws -> HanTyper.Stop? { try await type(text).map { .init(note: $0) } }  // fakes
+    func typeThroughManina(_ text: String) async throws -> ManinaTyper.Outcome? { nil }  // fakes: no Manina keyboard
+    var typesAnyScript: Bool { false }  // fakes
+    func slideClick() async throws { try await clickAgain() }  // fakes
 }
 
 /// See-think-act loop, one model call per step, like a coding agent's CLI loop: the model sees the goal, its own
@@ -57,20 +80,33 @@ extension Gestures {
     @Published var plan = ""
     @Published var steps: [JObject] = []
     @Published private(set) var shots: [Int: Data] = [:]  // step index -> screenshot the model decided on
+    /// Thumbnails and answers of `sameShots`, so each pair of screenshots is compared once (ShotCache).
+    let shotCache = ShotCache()
     @Published private(set) var running = false
     var pointerAt = CGPoint.zero  // last pointer position (screen fractions)
     var touchCheck = TouchCheck()  // gestures acknowledged by the board but not reaching the iPhone
+    /// The touch check saw the pointer work in this run (TouchCheck.works), once per run: PointerProof's evidence.
+    var onPointerWorks: (() -> Void)?
+    /// The touch check's probe ran (a pointer round changed nothing) and did not find the pointer, or could not tell.
+    var onPointerUnproven: (() -> Void)?
     var progress = NoProgress()  // the same action repeated while the screen stays much the same
     /// When the last gesture ended: the model never decides on a frame from before it.
     var lastActed = 0.0
     /// Awaited before every look and every gesture (the app holds the run while its own UI is in front).
     var gate: (() async throws -> Void)?
+    /// Failed opens count from this step on (AgentLoop+OpenStuck): set after the user went on from its ask.
+    var openStuckFrom = 0
+    /// The model was told to switch to Pinyin with the globe key's menu (AgentLoop+Keyboard): the next miss asks the user.
+    var globeSwitchTold = false
     /// True while `pausedBeforeGesture` is inside `gate`. A pause during a look (no gesture chosen yet) does not
     /// set it, so Continue still runs the action decided from the screen after the pause.
     var droppingChosenGesture = false
     var chosenGestureDropped = false
     /// The last round sent nothing because the person paused: it says nothing about the screen.
     var roundDroppedByPause = false
+    /// The last round's first tap was dropped because its target changed since the model looked: this round's first
+    /// tap is not checked again (bounded: one more look per such tap).
+    var firstTapLookedAgain = false
     /// Ceilings, not budgets: tokens cost only when written. Henry 2026-11-19: the actor's 1000 cut every README
     /// write of a 25-order run (11 retries, never finished). A reply still cut at its ceiling is asked once more
     /// with `cutRetryTokens` (the gateway lowers anything above its own ceiling, never refuses it).
@@ -102,6 +138,7 @@ extension Gestures {
     var eachDone = Set<String>()  // cards each has already opened this run
     var cache = ActionCache()  // taps that follow the same tap each time, done by code (ActionCache)
     var cachedSteps = 0
+    var typeStats = TypeStats()  // pinyin stops and paste fallbacks this run, for run_ended
     var steering: [String] = []  // words the user added while the run goes, for the next round (AgentLoop+Steer)
     /// A saved intent's recorded steps, done without the model while the screen matches (Replay).
     var replay = Replay()
@@ -129,9 +166,16 @@ extension Gestures {
     var fileView: String?  // the last long `file` result (a listing, a file's text), for the next round only
     var viewedSinceWrite: Set<String> = []  // paths `file view` read since the run last wrote a file
     var resultWritten = false  // a `file` write that worked this run (the README, a table)
+    var autoResult: (path: String, text: String)?  // the result the app saved from the notebook (saveListResult)
     /// A saved plan for this run (PlanCache), set before start: the first round goes to the actor with it.
     var cachedPlan: String?
+    /// The cached plan was written in the chat, before the screen was seen: the planner still takes the first round.
+    var planSketch = false
     private(set) var usedCachedPlan = false
+    /// This run's PLAN started as the chat's sketch (the first round's note to the planner).
+    var sketched = false
+    /// The planner already looked at an actor's "fail" this run (confirmDone).
+    var gaveUpAsked = false
     /// The plan the planner wrote in the run's first round (or the cached one used): what PlanCache keeps.
     var firstPlan: String?
     var handedBack = false  // everything collected: the phone is the user's again, the result is written without it
@@ -150,6 +194,10 @@ extension Gestures {
     /// The run's notes on disk as they are made (LiveNotes); `resultName` names their folder (the intent's name).
     var liveNotes = LiveNotes()
     var resultName: String?
+    /// A run from a chat card: the card's name, for the notes' folder (not `resultName`, which also tells the done
+    /// guard that an intent ran before).
+    var folderTitle: String?
+    var notesName: String? { resultName ?? folderTitle }
     var runFolder: String?  // where this run's results go (RunFolder), fixed at its start
     var scrollGain = 1.0  // how far this phone's lists glide past a swipe (ScrollMeter), 1 = not at all
     var foldersAtStart: Set<String> = []  // top-level folders there were then
@@ -158,10 +206,10 @@ extension Gestures {
     var limitFrame: Data?
     var limitLines: [DemoAnalysis.Line] = []
     var limitHit: String?
-    /// Puts text on the clipboard for `write` (the app hops to the front to do it). True = ready to paste.
-    var onWrite: ((String) async throws -> Bool)?
     /// "Needs your help": asked when the actor gives up or errors repeat; nil = end the run as before.
     var onHelp: ((String) async -> HelpChoice)?
+    /// The words for the user while help is asked, when the reason is only for the record (errorsReason).
+    private(set) var helpMessage: String?
     private var helpAsked = 0
     /// Connection revision of the accepted/restored look; a reconnect invalidates its actions.
     var acceptedLookLinks: Int?
@@ -189,10 +237,30 @@ extension Gestures {
     struct LookClock { var imageMs = 0.0, treeMs = 0.0, firstTokenMs = 0.0, firstDoMs = 0.0, streamEndMs = 0.0 }
     var lookClock = LookClock()
     var verdictSpent = 0.0, landingSpent = 0.0
+    /// The last tap's landing check ran and did not find the pointer (AgentLoop+Verdict `tapResult`).
+    var landingUnseen = false
     var specUsed = false, specCancelled = false
+    /// The look-ahead started after a tap whose only change was next to its target: maybe the pointer's hover
+    /// highlight rather than the press. Its "done" is not taken (LookAhead.takeSpeculative).
+    var specAfterNearChange = false
     private var lastStepEnded = 0.0
     private var timingIndex = 0
     var deviceHealth: () -> DeviceHealth.Snapshot = { .ok }
+    /// The board's video comes over Bluetooth, not Wi-Fi (slow, often behind): FrameLag tells the user.
+    var videoOverBluetooth: () -> Bool = { false }
+    /// The picture can't move on until the next keyframe (the decoder's reference chain broke, the board's buffer
+    /// froze, decoding keeps failing): FrameLag asks to restart Screen Mirroring at once.
+    var videoFrozen: () -> Bool = { false }
+    /// The address of another device that holds the board's video link on this network, when the board said so.
+    var videoOwnerElsewhere: () -> String? = { nil }
+    /// Shows FrameLag.hint; once per run (`slowVideoHinted`).
+    var onSlowVideo: (() -> Void)?
+    var slowVideoHinted = false
+    /// The board refused a gesture because the iPhone's USB is asleep (UsbAsleep): the next look waits in Recovery
+    /// until a probe goes through.
+    var inputAsleep = false
+    /// ProtectedScreen asked about a black screen; not again until a screen that is not black was seen.
+    var protectedAsked = false
     var onNotice: ((String, Notifier.Kind) -> Void)?
     private var lowPowerNoted = false
     private var batteryWarned = false
@@ -204,11 +272,22 @@ extension Gestures {
     var mirrorSuspicious = false
     /// The run's own reasons to ask (the help panel words them for people).
     static let stepLimitReason = "step limit reached", stallReason = "the screen did not change"
+    /// The end of a fail step's reason after `maxFailures` failed rounds ("3 errors in a row"): the run's record,
+    /// RunPolicy and Trial match it; the user reads ModelRequestFailure.streakMessage.
+    static let errorsReason = "errors in a row"
     /// Before a risky step (paying, sending, deleting, account settings) the actor asks; nil or the setting
     /// off = it goes on by itself. Continue = do it, Skip = don't, Stop = end the run.
     var onConfirm: ((String) async -> HelpChoice)?
     static let askBeforeRiskyKey = "askBeforeRisky"
+    static let askComposedKey = "askComposedSends"
+    /// Model errors that asking again can't fix: the run ends with their message at once. handsy_key: our gateway
+    /// refused the Manina AI key or it has no balance left.
+    static let finalErrors: Set<String> = ["rate_limit_day", "trial_run_ended", "key_invalid", "handsy_key"]
     var askMode: AskMode?  // nil = the stored setting
+    var askComposedSends: Bool?  // nil: Settings › Ask before sending words the agent wrote (default off)
+    /// The words the user wrote, when the task is not them: a chat's card has the task its model wrote, message text
+    /// included ("发一句生日祝福，例如「…」"), which are not the user's words. nil = the task is the user's own.
+    var userWords: String?
     /// Free line: the actor sees the screen's element list (UITree, built here) and may answer `tap #ID`.
     var screenTree = false
     /// The free line: Spark builds the tree of the sent frame and lists it; the reply brings it back for `tap #ID`.
@@ -218,9 +297,20 @@ extension Gestures {
     /// The last tree sent and its frame, for ScreenDiff; `screenDiff` is what changed from the tree before it.
     var lastTreeTexts: [String]?, lastTreeFrame: Data?, screenDiff: String?
     var lookTree: UITree?, lookFrame: Data?  // the actor's last look and its frame: its OCR, read once (lookLines)
+    var lookSent: Data?  // that look's model image (the tree is built on it; ElementsReport names it by its sha256)
     var shotLines: (shot: Data, lines: [DemoAnalysis.Line])?
+    var tapBand: (shot: Data, y: Int, lines: [DemoAnalysis.Line])?  // the band read around a tap (tapLabel)
     var seenLines = SeenLines(), recordAudits = 0  // RecordAudit
     var readPastStart = false  // the last screen read: its dated items all before the goal's dates
+    var treeWait = FramePrep.treeWait  // a look waits this long for the on-device tree (tests on a slow runner: longer)
+    /// Trees late in a row this run. A slow phone (iPhone X: OCR 3.4-7 s) never has it in time: each look waited
+    /// 1.2 s for nothing and the OCR held the CPU (2026-11-23, 6 of 6 looks late); from `FramePrep.lateLimit` on, none is built.
+    var treesLate = 0
+    /// Trees that took longer than `FramePrep.slowTree` to build, in a row: a phone that slow (iPhone X) builds none
+    /// for the rest of the run. Lateness against a fast reply alone no longer stops the tree (2026-12-01: with
+    /// 0.7 s replies a 13 Pro's 2 s tree was "late" twice by the third step, and the element boxes stopped for the run).
+    var slowTrees = 0
+    var wantsTree: Bool { screenTree && !serverTree && slowTrees < FramePrep.lateLimit }
     var listRead = false, backChecked = false  // the list read past the goal's dates; a scroll back up was refused once
     /// Who answered the last request (servedModel, e.g. "handsy-jev" when Jev took the step).
     var lastServed: String?
@@ -241,24 +331,32 @@ extension Gestures {
         if !resuming {
             self.task = task; plan = ""; steps = []; shots = [:]
             recorder.task?.cancel(); recorder = RecorderState()
-            notebook = Notebook(); learned = []; lookedUp = []; fileView = nil; viewedSinceWrite = []; resultWritten = false; handedBack = false; handBackRounds = 0; guided = []; listRead = false; backChecked = false
+            notebook = Notebook(); learned = []; lookedUp = []; fileView = nil; viewedSinceWrite = []; resultWritten = false; autoResult = nil; handedBack = false; handBackRounds = 0; guided = []; listRead = false; backChecked = false
             filesSince = Date(); resultsAtStart = MemoryFiles.open().results(); assistiveHits = []; liveNotes = LiveNotes()
+            runFolder = nil; foldersAtStart = []  // a new task gets its own folder, not the last run's
+            StepWaits.movingSteps = 0  // the last run's moving screen says nothing about this one
             limitCheck = nil; limitFrame = nil; limitLines = []; limitHit = nil
             metrics?.runStarted()
         }
         StepReport.shared.clear()
+        ElementsReport.shared.clear()
         UITree.ocrCache.clear()  // a new run never reuses the last run's OCR
+        InputSource.shared.reset()  // the user may have switched keyboards between runs
         recalled = memory?.recall(chatContext.isEmpty ? task : task + "\n" + chatContext) ?? []
         tools = ToolStore.shared.active
         DebugLog.write("tools: " + (tools.isEmpty ? "none" : tools.map(\.id).joined(separator: ", ")))  // the system prompt is not in the trace
         pointerAt = .zero
         (touchCheck, progress, checkpoints) = (TouchCheck(), NoProgress(), Checkpoints())
         steering = []
-        if !resume { (cache, cachedSteps, eachChecked, eachDone) = (ActionCache(), 0, [], []) }
+        if !resume { (cache, cachedSteps, eachChecked, eachDone, typeStats) = (ActionCache(), 0, [], [], TypeStats()) }
         (seenLines, recordAudits) = (SeenLines(), 0)
         inventory = Inventory(task: task, until: replay.until != nil)
         lastActed = 0
+        slowVideoHinted = false
+        (inputAsleep, protectedAsked) = (false, false)
         helpAsked = 0
+        openStuckFrom = 0
+        globeSwitchTold = false
         restarts = 0
         restartNote = ""
         sendGuard = SendGuard()
@@ -272,16 +370,25 @@ extension Gestures {
         if !traceStarted { trace?.start(task: task) }
         trace?.write(kind: "policy", policy.trace)
         usedCachedPlan = false
+        sketched = false
+        gaveUpAsked = false
         if !resuming { firstPlan = nil }
         if !resuming, let saved = cachedPlan, !saved.isEmpty {  // the planner's first round is skipped (PlanCache)
             plan = saved
-            firstPlan = saved
-            usedCachedPlan = true
-            checkpoints.lastAt = 0
-            record(nil, ["action": .str("plan"), "plan": .str(saved), "plan_zh": .str(saved), "cached": .bool(true)])
-            DebugLog.write("plan: the intent's saved plan (\(saved.count) chars); no planner for the first round")
+            if planSketch {
+                sketched = true
+                record(nil, ["action": .str("plan"), "plan": .str(saved), "plan_zh": .str(saved), "sketch": .bool(true)])
+                DebugLog.write("plan: the chat's steps as a sketch (\(saved.count) chars); the planner checks them on the first round")
+            } else {
+                firstPlan = saved
+                usedCachedPlan = true
+                checkpoints.lastAt = 0
+                record(nil, ["action": .str("plan"), "plan": .str(saved), "plan_zh": .str(saved), "cached": .bool(true)])
+                DebugLog.write("plan: the intent's saved plan (\(saved.count) chars); no planner for the first round")
+            }
         }
         cachedPlan = nil
+        planSketch = false
         if resuming { record(nil, ["action": .str("resumed"), "reason": .str("the run had stopped; it goes on from the screen in front now")]) }
         running = true
         job = Task { [weak self] in
@@ -330,6 +437,12 @@ extension Gestures {
     }
 
     func record(_ shot: Data? = nil, _ step: JObject) {
+        var step = step
+        // a run that fails on a phone that eats typed spaces says so: the model's reason rarely names it
+        if step["action"]?.str == "fail", typeStats.spacesEaten > 0 {
+            step["cause"] = .str(SpaceCheck.cause)
+            if step["message"] == nil { step["message"] = .str(((step["reason"]?.str).map { "\($0); " } ?? "") + SpaceCheck.reasonNote) }
+        }
         if let shot { shots[steps.count] = shot }
         steps.append(JObject([("t", .num(now())), ("shot", .bool(shot != nil))]).merging(step))
         trace?.write(kind: "step", step)
@@ -344,46 +457,83 @@ extension Gestures {
     /// The screen is gone (board, hotspot or mirroring lost): pause the run until it is back, in stages.
     /// Returns how many seconds it took, or nil if the screen was there all along. Never ends the run for a
     /// lost link before Recovery.limit.
-    func waitForScreen(poll: Double = 0.5, forceRestore: Bool = false,
+    /// `awaitFrame`: the screen looks live but sent nothing (a failed LinkCheck): wait for a frame newer than now,
+    /// as Recovery's `frames` part (the ask, the limit), instead of taking the link's word that it streams.
+    func waitForScreen(poll: Double = 0.5, forceRestore: Bool = false, awaitFrame: Bool = false,
                        deadline: Double? = nil) async throws -> Double? {
-        guard let screen, forceRestore || !screen.live else { return nil }
+        guard let screen, forceRestore || awaitFrame || inputAsleep || !screen.live || link?().inputGone == true else { return nil }
         let deadline = deadline ?? now() + recoveryLimit
         var recovery = Recovery(at: now(), limit: max(0, deadline - now()))
         var shown: Recovery.Stage?
+        var awaitFrame = awaitFrame  // a restore the board answers "video frozen" waits for a frame from then on
+        var unseen: Recovery.Part = awaitFrame ? .frames : inputAsleep ? .locked : .board  // what a timeout names when no stage was shown
+        var probed = 0.0
+        // Only the USB refusal brought us here: the screen streams all along, so no newer frame is needed after it
+        let asleepOnly = inputAsleep && screen.live && !forceRestore && !awaitFrame && link?().inputGone != true
+        var blackSince: Double?, blackChecked: Data?, black = false  // BlackStall: the last frame is all black
         defer { if shown != nil { onRecover?(nil) } }
         while true {
             try Task.checkCancellation()
-            guard now() < deadline else { throw BlindError(reason: Recovery.reason(shown?.part ?? .board, lan: shown?.lan ?? false)) }
+            try screen.checkAvailability()
+            guard now() < deadline else { throw BlindError(reason: Recovery.reason(shown?.part ?? unseen, lan: shown?.lan ?? false),
+                                                           cause: inputAsleep ? UsbAsleep.cause : nil) }
             var state = link?() ?? Recovery.Link(connected: phone?.device.connected ?? true, sta: nil,
                                         ap: screen.live ? "streaming" : nil, frameAt: screen.live ? now() : 0)
-            if forceRestore, state.connected, state.sta != 0, state.ap == "streaming" {
+            if inputAsleep, state.connected, now() - probed >= UsbAsleep.probeEvery {
+                probed = now()
+                inputAsleep = await UsbAsleep.still(phone?.device)
+                if !inputAsleep { DebugLog.write("usb asleep: a probe went through; the iPhone's USB is awake") }
+            }
+            if inputAsleep { state.usb = "asleep" }  // the board's status may still say ok: its refusal says otherwise
+            else if asleepOnly, screen.live { state.frameAt = max(state.frameAt, now()) }
+            if forceRestore, !awaitFrame, state.connected, state.sta != 0, state.ap == "streaming" {
                 // In snap mode no new frame arrives until restore requests it. The restore handler,
                 // not this synthetic timestamp, must validate the newly decoded image.
-                guard restore != nil else { throw BlindError() }
+                guard restore != nil else { throw BlindError(cause: BlindError.noRestore) }
                 state.frameAt = now()
             }
             switch recovery.next(state, at: now()) {
-            case .live where screen.live || forceRestore:
+            case .live where screen.live || forceRestore || awaitFrame:
                 let restoringLinks = phone?.device.links
                 do { try await restore?() }
                 catch {
                     try Task.checkCancellation()
                     if connectionChanged(since: restoringLinks) { break }
-                    throw error
+                    // A forced restore (a stale frame, snap-per-step) the board answers "video frozen": thrown, it came
+                    // back as a hiccup the next look repeated at once, hundreds of times with no ask (reproduced on our
+                    // iPhone X). Wait for a frame here instead: the frozen ask, the black stall, the 5-minute limit.
+                    if !awaitFrame, Recovery.videoFrozen(error) {
+                        DebugLog.write("recover: the board's video is frozen; waiting for a frame (Recovery)")
+                        (awaitFrame, unseen) = (true, .frames)
+                        break
+                    }
+                    // still no picture (a snap the board answers "video frozen"): keep waiting, a little slower
+                    guard awaitFrame else { throw error }
+                    DebugLog.write("recover: no fresh frame yet (\(error.localizedDescription)); waiting")
+                    try await Task.sleep(nanoseconds: 2_000_000_000)
+                    break
                 }
                 guard !connectionChanged(since: restoringLinks), screen.live else { break }
                 await screen.settled()
                 try Task.checkCancellation()
-                guard now() < deadline else { throw BlindError(reason: Recovery.reason(shown?.part ?? .board, lan: shown?.lan ?? false)) }
+                guard now() < deadline else { throw BlindError(reason: Recovery.reason(shown?.part ?? unseen, lan: shown?.lan ?? false)) }
                 guard !connectionChanged(since: restoringLinks) else { break }
                 return now() - recovery.started
             case .live: break
             case .wait(let stage):
+                if stage.part == .frames, let frame = screen.frame {
+                    if frame != blackChecked { blackChecked = frame; black = await Vision.off({ Vision.black(frame) }) }
+                    blackSince = black ? blackSince ?? now() : nil
+                } else { blackSince = nil }
+                if BlackStall.due(part: stage.part, blackSince: blackSince, at: now()) {
+                    DebugLog.write("recover: the screen stayed black with no new frame for \(Int(ProtectedScreen.wait)) s; ending (black stall)")
+                    throw BlindError(reason: BlackStall.reason, cause: BlackStall.cause)
+                }
                 if stage != shown { shown = stage; onRecover?(stage) }
                 if stage.part != mirrorPart { mirrorPart = stage.part; mirrorPartSince = now() }
                 await healMirroring(stage)
             case .giveUp(let reason):
-                throw BlindError(reason: reason)
+                throw BlindError(reason: reason, cause: inputAsleep ? UsbAsleep.cause : nil)
             }
             try await Task.sleep(nanoseconds: UInt64(poll * 1e9))
         }
@@ -391,7 +541,7 @@ extension Gestures {
 
     func connectionChanged(since revision: Int?) -> Bool {
         guard let device = phone?.device else { return false }
-        return !device.connected || revision.map { device.links != $0 } == true
+        return !device.connected || link?().inputGone == true || revision.map { device.links != $0 } == true
     }
 
     /// iPad: the screen rotated or the mirrored shape changed since `revision` (never on iPhone: no geometry).
@@ -426,11 +576,18 @@ extension Gestures {
                 }
                 acceptedLookLinks = restoredLinks
             }
-            guard let screen, screen.live else { throw BlindError() }  // never let the model act blind
+            guard let screen else { throw BlindError(cause: BlindError.noScreen) }
+            guard screen.live else {  // never let the model act blind, and never end the run for a blink either:
+                // the picture dropped between the wait above and here. Back into that wait (Recovery: the ask, the
+                // 5 minutes) with the same deadline; it ends the run only when the screen stays gone.
+                if reconnectDeadline == nil { reconnectDeadline = now() + recoveryLimit }
+                DebugLog.write("ask: the screen dropped right after the wait; waiting for it again (Recovery)")
+                continue
+            }
             var frame = screen.frame
             let frameAt = screen.capturedAt, started = now(), requestLinks = phone?.device.links
             let requestGeometry = screen.geometry
-            let wantTree = role == "actor" && screenTree && !serverTree
+            let wantTree = role == "actor" && wantsTree
             // the frame prepared for this look when the screen has not changed since: its image and tree are
             // (being) built, a newer copy of the same screen would start them over (2026-11-18: 14 of 21 looks)
             if let now = frame, let prepared = framePrep.frame, prepared != now {
@@ -441,13 +598,19 @@ extension Gestures {
             var tree: UITree?
             if let frame {
                 framePrep.start(frame, wantTree: wantTree)  // nothing new when it is the prepared frame
-                if let ready = await framePrep.take(frame, wantTree: wantTree), ready.image.count > 0 {
+                if let ready = await framePrep.take(frame, wantTree: wantTree, treeWait: treeWait), ready.image.count > 0 {
                     sent = ready.image
                     tree = ready.tree
                     lookClock.imageMs = ready.imageMs
                     lookClock.treeMs = ready.treeMs
-                    if ready.treeLate { DebugLog.write(String(format: "tree late: not built within %.1f s, the look goes without it", FramePrep.treeWait)) }
-                    else if let tree { DebugLog.write("step " + tree.timingLine) }
+                    if ready.treeLate, treeWait <= 0 {
+                        // not built yet: the look goes now, the tree goes on building for the tap checks (lookLines)
+                        DebugLog.write("tree not built yet: the look goes without its listing")
+                    } else if ready.treeLate {
+                        treesLate += 1
+                        DebugLog.write(String(format: "tree late: not built within %.1f s, the look goes without it", treeWait)
+                                       + (wantsTree ? "" : "; no tree for the rest of the run (late \(treesLate) times in a row)"))
+                    } else if let tree { treesLate = 0; DebugLog.write("step " + tree.timingLine) }
                 }
             }
             if sent == nil {
@@ -467,7 +630,9 @@ extension Gestures {
                 (lastTreeTexts, lastTreeFrame) = (texts, sent)
             }
             if role == "actor" {
-                (lookTree, lookFrame) = (tree, frame)
+                (lookTree, lookFrame, lookSent) = (tree, frame, sent)
+                if let tree, let sent { ElementsReport.shared.set(tree, image: sent) }
+                else if wantTree, let frame, let sent { reportTreeWhenBuilt(frame: frame, sent: sent) }
                 if let tree, !recordFields.isEmpty { seenLines.add(tree.lines.map(\.text)) }
             }
             if role == "actor", let frame, let sent { offerToRecorder(full: frame, sent: sent) }
@@ -546,7 +711,10 @@ extension Gestures {
             if lastActed > 0 { rec["frame_after_action_s"] = .num(((frameAt - lastActed) * 100).rounded() / 100) }
             trace?.write(frame, kind: "llm", rec.merging(reply.diagnostics))
             try Task.checkCancellation()
-            if geometryChanged(since: requestGeometry) {
+            // a done sends nothing: a changed link or screen shape cannot make it miss, and dropping it left the run
+            // waiting for the link with the goal already done (the person stopped it then)
+            let ends = role == "actor" && (try? Actions.parseActions(answer)).map(Actions.onlyDone) == true
+            if !ends, geometryChanged(since: requestGeometry) {
                 turned += 1
                 guard turned <= Self.turnRetries else { throw BlindError(reason: Self.turningReason) }
                 DebugLog.write("model reply discarded (\(turned) of \(Self.turnRetries)): the screen rotated or the mirrored "
@@ -554,7 +722,7 @@ extension Gestures {
                 await steadyGeometry()
                 continue
             }
-            if connectionChanged(since: requestLinks) {
+            if !ends, connectionChanged(since: requestLinks) {
                 DebugLog.write("model reply discarded: board connection changed; restoring the screen before another look")
                 acceptedLookLinks = requestLinks
                 if reconnectDeadline == nil { reconnectDeadline = now() + recoveryLimit }
@@ -568,7 +736,13 @@ extension Gestures {
 
     func run() async {
         var failures = 0, stalls = 0, rounds = 0
+        var unchanged = 0  // rounds in a row that changed nothing, any kind (LinkCheck); stalls skips some (StallCount)
+        var cutOffs = 0  // of this streak's failures: model answers that timed out or were cut off
         var scripting = replay.current != nil  // a saved intent's steps first (ScriptRunner), then the model
+        // the task's app guide is read from the server (up to 5 s) while the app opens, not after it (2026-11-25:
+        // the wait from the line's lease to the first model call was 23 s for one run in ten)
+        let guiding = Task { @MainActor in await self.guideAtStart() }
+        defer { guiding.cancel() }
         do {
             if startsOnHome, !scripting, !steps.contains(where: { Actions.gestures.contains($0["action"]?.str ?? "") || $0["action"]?.str == "resumed" }),
                let app = AppNames.only(in: task) {
@@ -578,10 +752,10 @@ extension Gestures {
             }
             if foldersAtStart.isEmpty { foldersAtStart = RunFolder.folders() }
             if runFolder == nil {
-                runFolder = RunFolder.from(steps) ?? LiveNotes.newFolder(resultName ?? task, since: filesSince, files: MemoryFiles.open(since: filesSince))
+                runFolder = RunFolder.from(steps) ?? LiveNotes.newFolder(notesName ?? task, since: filesSince, files: MemoryFiles.open(since: filesSince))
             }
             if let runFolder { liveNotes.use(runFolder, files: MemoryFiles.open()) }
-            await guideAtStart()
+            await guiding.value
             while true {
                 try await holdForPower()
                 rounds += 1
@@ -613,6 +787,11 @@ extension Gestures {
                     }
                     if try await step() {
                         guard steps.last?["action"]?.str == "fail" else { return finish() }
+                        if Self.failsOnDecline(steps) {  // nothing to help with: the user said no to the step it needed
+                            DebugLog.write("declined: the model gave up on a step the user said no to; the run stops")
+                            record(nil, ["action": .str("stopped"), "by": .str("declined")])
+                            return finish()
+                        }
                         switch try await askForHelp() {
                         case .stop: return finish()
                         case .goOn: stalls = 0
@@ -623,9 +802,11 @@ extension Gestures {
                     failures = 0
                     modelBackoffs = 0
                     if roundDroppedByPause { continue }  // no gesture, no stall (the next look takes the flag)
-                    stalls = steps.last?["changed"] == .bool(false) ? stalls + 1 : 0
+                    if HeldDone.stands(steps), endWithHeldDone("a move after it changed nothing") { return finish() }
+                    stalls = StallCount.next(stalls, after: steps)
+                    unchanged = steps.last?["changed"] == .bool(false) ? unchanged + 1 : 0
                     if handedBack { continue }  // no screen to check or be stuck on
-                    try await checkLink(unchanged: stalls)
+                    try await checkLink(unchanged: unchanged)
                     if try await stuck() {
                         switch try await askForHelp() {
                         case .stop: return finish()
@@ -637,8 +818,14 @@ extension Gestures {
                     failures = 0  // no gesture was sent; the next look restores the screen first
                 } catch let e where e is BlindError || e is CancellationError || Task.isCancelled {
                     throw e
-                } catch let e as LLMError where e.kind == "rate_limit_day" || e.kind == "trial_run_ended" {
-                    throw e  // retrying can't help (today's quota, or the free line ended the run): ends it with the message
+                } catch let e as LLMError where e.kind.map(Self.finalErrors.contains) == true {
+                    throw e  // retrying can't help (today's quota, the free line ended the run, a refused key): ends it with the message
+                } catch let e as DeviceError where UsbAsleep.matches(e) {
+                    // The board could not reach the iPhone over USB: not the AI service's fault, so not one of the
+                    // errors in a row. The next look waits in Recovery (unlock the iPhone) until a gesture gets through.
+                    DebugLog.write("usb asleep: the board refused a gesture; the next look waits for the iPhone's USB")
+                    record(nil, ["action": .str("hiccup"), "kind": .str(UsbAsleep.cause), "reason": .str(String(e.message.prefix(200)))])
+                    inputAsleep = true
                 } catch {  // a bad reply or a dropped link: recover, don't crash
                     if policy.unattended, RunPolicy.backsOff(error) {
                         let delay = policy.backoff(attempt: modelBackoffs)
@@ -649,11 +836,26 @@ extension Gestures {
                         continue
                     }
                     modelBackoffs = 0
-                    record(nil, ["action": .str("hiccup"), "reason": .str(String(error.localizedDescription.prefix(300)))])
+                    let cutOff = ModelRequestFailure.cutOff(error)
+                    record(nil, ["action": .str("hiccup"), "kind": .str(ModelRequestFailure.kind(error)),
+                                 "reason": .str(cutOff ? ModelRequestFailure.cutOffHiccup : String(error.localizedDescription.prefix(300)))])
                     let linkLost = error is DeviceError && screen?.live == false  // the next look waits for it (waitForScreen)
                     failures += linkLost ? 0 : 1  // a lost link is not the agent's fault
+                    if failures == 1 { cutOffs = 0 }
+                    if cutOff, !linkLost { cutOffs += 1 }
+                    if failures >= maxFailures, workComplete() {
+                        // 2026-11-20: 25 rides collected and saved, then the closing reply was cut three times and
+                        // the run ended in help although the work was done. Now it ends as done, the result kept.
+                        DebugLog.write("errors: \(failures) in a row after the work was complete; the run ends as done")
+                        var act: JObject = ["action": .str("done"), "answer": .str(""),
+                                            "reason": .str("the model failed \(failures) times in a row after the work was complete: the result is saved")]
+                        attachNotebook(&act)
+                        record(nil, act)
+                        return finish()
+                    }
                     if failures >= maxFailures {
-                        record(nil, ["action": .str("fail"), "reason": .str("\(failures) errors in a row")])
+                        record(nil, ["action": .str("fail"), "reason": .str("\(failures) \(Self.errorsReason)"),
+                                     "message": .str(ModelRequestFailure.streakMessage(failures, cutOff: cutOffs >= failures))])
                         switch try await askForHelp() {
                         case .stop: return finish()
                         case .goOn: failures = 0
@@ -666,8 +868,11 @@ extension Gestures {
             }
         } catch let e where e is CancellationError || Task.isCancelled {
             record(nil, ["action": .str("stopped")])
+            _ = endWithHeldDone("the run was stopped after it")
         } catch let e as BlindError {
-            record(nil, ["action": .str("fail"), "reason": .str(e.reason)])
+            var fail: JObject = ["action": .str("fail"), "reason": .str(e.reason)]
+            if let cause = e.cause { fail["cause"] = .str(cause) }
+            record(nil, fail)
         } catch {  // e.g. the model itself is unreachable
             record(nil, ["action": .str("error"), "reason": .str(ModelRequestFailure.message(error))])
         }
@@ -729,11 +934,16 @@ extension Gestures {
 
     /// Pauses for the user (at most twice a run, unless unattended is restarting on its own).
     private func askForHelp() async throws -> AfterHelp {
+        if endWithHeldDone("the run asked for help after it") { return .stop }
         if policy.helpTimeout == nil {
             guard onHelp != nil, helpAsked < 2 else { return .stop }
         } else if onHelp == nil { return .stop }
         let reason = steps.last?["reason"]?.str ?? ""
-        record(nil, ["action": .str("help"), "reason": .str(reason)])
+        helpMessage = steps.last?["message"]?.str
+        defer { helpMessage = nil }
+        var help: JObject = ["action": .str("help"), "reason": .str(reason)]
+        if let helpMessage { help["message"] = .str(helpMessage) }
+        record(nil, help)
         let (choice, automatic) = await chooseHelp(reason)
         try Task.checkCancellation()
         switch choice {
@@ -765,13 +975,38 @@ extension Gestures {
         return .goOn
     }
 
+    /// The run ends with the done a guard held (HeldDone), when no move since the hold has changed the screen: its
+    /// answer is the result, not lost to a stop or an ask for help that came after it. Once the screen moved on, the
+    /// held answer may be stale: help asks and a stop stays a stop, as before.
+    func endWithHeldDone(_ why: String) -> Bool {
+        guard let answer = HeldDone.pending(steps) else { return false }
+        DebugLog.write("held done: \(why); its answer is the result")
+        var act = HeldDone.done(answer, why: why)
+        attachNotebook(&act)
+        record(nil, act)
+        return true
+    }
+
     /// The actor asked before a risky step. True = the run is over (stopped).
     /// Unattended never approves one on its own: no answer, or "don't ask", becomes a skip.
-    func confirm(_ reason: String) async throws -> Bool {
+    /// `always`: asked in every ask mode (the send guard: no setting lets a broken message go out unseen).
+    func confirm(_ reason: String, always: Bool = false) async throws -> Bool {
         let mode = askMode ?? .current
-        let asks = onConfirm != nil && (mode.asks(reason) || (inventory.needed && mode != .never))
+        // The batch check holds deletes and changes, not a message the task asked to send (2026-11-23: "清空输入框"
+        // in the task made the send of "好的，明天见！" wait for an answer nobody saw)
+        let batch = inventory.needed && mode != .never && AskMode.kind(reason) != .send
+        // Settings switch, off by default (Henry 2026-12-07): a message the agent wrote itself waits for a yes while
+        // someone watches, in every mode ("go ahead (no need to ask for this)" sent replies whose words the task never
+        // gave). Words from the task still go at once; off, nothing changes. From a chat, only what the user wrote
+        // there counts as theirs: the chat's model wrote the task, and its own example text went out unasked.
+        let composed = (askComposedSends ?? UserDefaults.standard.bool(forKey: Self.askComposedKey))
+            && !policy.unattended && onConfirm != nil && AskMode.plainSend(reason)
+            ? Self.composedSend(task: userWords ?? task, steps: steps) : nil
+        let asks = onConfirm != nil && (always || mode.asks(reason) || batch || composed != nil)
         if !asks {
-            if policy.unattended {
+            // Unattended, a send the settings don't ask about goes out: a scheduled "send X to Y" is the task itself
+            // (11-30: 18 runs held by our own guards, sends among them). Payments, deletes and changes stay skipped.
+            if policy.unattended, !AskMode.plainSend(reason) {
                 record(nil, ["action": .str("skipped"), "confirmed_by": .str("policy"),
                              "reason": .str("not done unattended (a risky step is never approved on its own): \(reason)")])
                 return false
@@ -780,7 +1015,8 @@ extension Gestures {
             return false
         }
         if inventory.needed { Analytics.capture("confirm_shown", ["kind": "inventory", "items": notebook.items.count]) }
-        let (choice, automatic) = await chooseHelp(inventoryReason(reason), confirm: true)
+        let shown = composed.map { reason + " — \u{201C}\($0.prefix(80))\u{201D}" } ?? reason  // the words it will send
+        let (choice, automatic) = await chooseHelp(inventoryReason(shown), confirm: true)
         try Task.checkCancellation()
         switch choice {
         case .stop:
@@ -799,9 +1035,39 @@ extension Gestures {
         return false
     }
 
+    /// The model's fail comes right after the user said no to a risky step (confirm), with no other confirm and no
+    /// gesture that changed the screen in between: it gave up on what the user refused. The run then stops as the
+    /// user's choice (`by` declined) instead of asking for help: Skip and Take over had nothing to act on there, the
+    /// model failed again after each, and the run ended as the model's failure after the user's own "no".
+    nonisolated static func failsOnDecline(_ steps: [JObject]) -> Bool {
+        guard let last = steps.last, last["action"]?.str == "fail",
+              RunEnd(steps: [last], moves: 0, calls: 0, firmware: nil).reason == .modelFail else { return false }
+        for s in steps.dropLast().reversed() {
+            let name = s["action"]?.str ?? ""
+            if name == "skipped", s["confirmed_by"]?.str == "user" { return true }
+            if ["confirmed", "help", "takeover", "skipped", "fail", "stopped"].contains(name) || s["changed"] == .bool(true) {
+                return false
+            }
+        }
+        return false
+    }
+
+    /// The words of a send the agent wrote itself: the last text it typed is not in the task ("回复他" and it typed a
+    /// reply). Words the task gave ("跟张三说我晚点到" → "我晚点到") are the user's: nil, as is a run that typed nothing.
+    nonisolated static func composedSend(task: String, steps: [JObject]) -> String? {
+        guard let typed = steps.last(where: { $0["action"]?.str == "type" })?["text"]?.str else { return nil }
+        func core(_ t: String) -> String {  // letters and digits, half-width, case folded (HanTyper.core is main-actor)
+            (t.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? t).lowercased().filter { $0.isLetter || $0.isNumber }
+        }
+        let words = core(typed)
+        guard words.count >= 2, !core(task).contains(words) else { return nil }
+        return typed
+    }
+
     /// The actor's system prompt: the original, plus an intent's checklist as hints.
     var actorPrompt: String {
-        let base = BriefThink.apply(Prompts.actor) + "\n" + AssistiveTouchSpots.rule(geometry: screen?.geometry) + background
+        let rules = phone?.typesAnyScript == true ? Prompts.anyScript(Prompts.actor) : Prompts.actor
+        let base = BriefThink.apply(rules) + "\n" + AssistiveTouchSpots.rule(geometry: screen?.geometry) + background
             + ToolStore.prompt(tools) + AppGuides.prompt(guides) + resultsSection + Calls.prompt(task)
         let all = hints + replay.hints + (restartNote.isEmpty ? [] : [restartNote])
         return all.isEmpty ? base : base + "\n\nHints for this task:\n" + all.map { "- " + $0 }.joined(separator: "\n")
@@ -828,6 +1094,9 @@ extension Gestures {
     }
 
     func finish() {
+        // the run is over: a look still in flight (an early look, a retry) would only spend a model call
+        pendingLook?.task.cancel()
+        pendingLook = nil
         keepLessons()
         let last = steps.last { !["plan", "timing", "verdict"].contains($0["action"]?.str ?? "") }?["action"]?.str
         liveNotes.finish(done: last == "done", task: task, files: MemoryFiles.open(since: filesSince),
@@ -894,7 +1163,7 @@ extension Gestures {
                 record(nil, act)
                 continue
             }
-            if i == 0, planned.speculative, let shot = planned.shot {
+            if i == 0, planned.speculative, name != "done", let shot = planned.shot {  // a done sends nothing (takeSpeculative)
                 let nowFrame = screen?.frame
                 let pointer = pointerAt
                 let moved = await Vision.off { Vision.changed(shot, nowFrame, ignore: [pointer]) }
@@ -951,16 +1220,35 @@ extension Gestures {
                 if timing.leadMs == 0 { timing.lead(replied: StepWaits.replied, decided: decided, gating: gating, at: started) }
                 // after a tap in the same round the pointer moved again unseen: find it before pressing
                 let earlierTap = acts[..<i].contains { $0.act["action"]?.str == "tap" }
+                // the same spot as the tap just before: the pointer is already there, so the second tap is one more
+                // click (a game's choose-then-confirm); aiming again moved it off (Kingdom Rush, 2026-11-26)
+                let again = name == "tap" && i > 0 && Self.sameSpot(acts[i - 1].act, act)
                 // and what the model aimed at may have moved: an answer row reflows as tiles leave it, and the
                 // later taps hit gaps or other words (2026-11-06, Duolingo: right answers undone). Look again then.
-                if earlierTap, name == "tap", let x = act["x"]?.double, let y = act["y"]?.double {
+                // The first tap too, without the settle (the look already waited for a still screen): the page can
+                // stand still, then load more while the model thinks; Settings' account row pushed the list down
+                // ~0.1 screen and the tap hit a gap (2026-11-27). Once: the round after such a look taps unchecked,
+                // so a target that keeps moving (a video, a spinner) costs one look, never a loop.
+                let firstTap = name == "tap" && !earlierTap
+                let checkFirst = firstTap && !firstTapLookedAgain  // frames that cannot be compared: tapped as before
+                if firstTap { firstTapLookedAgain = false }
+                if earlierTap && !again || checkFirst, name == "tap", let x = act["x"]?.double, let y = act["y"]?.double {
                     let checked = now()
-                    timing.frameMs += await settle(ignoring: spots, busy: await still())
+                    if earlierTap { timing.frameMs += await settle(ignoring: spots, busy: await still()) }
                     let (frame, at, mask) = (screen?.frame, CGPoint(x: x / 1000, y: y / 1000), spots)
-                    let moved = await Vision.off { Vision.changed(seen, frame, at: at, ignore: mask) }
+                    var moved = await Vision.off { Vision.changed(seen, frame, at: at, ignore: mask, unknown: !checkFirst) }
+                    if moved, checkFirst, await targetKeepsChanging(seen, frame, at: at, ignore: mask) {
+                        DebugLog.write("step: the target of tap \(i + 1) keeps changing by itself (a countdown, a video); tapping as looked")
+                        moved = false
+                    }
                     DebugLog.write(String(format: "step: target check before tap %d took %.1f s", i + 1, now() - checked))
                     if moved {
                         DebugLog.write("step: the target of tap \(i + 1) changed since the model looked; looking again")
+                        if checkFirst {  // nothing recorded yet this round: no step to mark
+                            firstTapLookedAgain = true
+                            record(nil, ["action": .str("stale_look"), "reason": .str("the target changed after the look")])
+                            return false
+                        }
                         verdict(true)
                         return false
                     }
@@ -970,21 +1258,35 @@ extension Gestures {
                     record(planned.shot, act)
                     return false
                 }
-                if name == "swipe" { SwipeClamp.apply(&act, limit: SwipeClamp.limit / max(1, scrollGain)) }
+                if name == "swipe", SwipeClamp.feed(task) { SwipeClamp.pageTurn(&act) }
+                if name == "swipe" { SwipeClamp.apply(&act, limit: SwipeClamp.limit(gain: scrollGain)) }
+                // the screen the model saw shows the field as typed: nothing typed or cleared earlier in this round
+                let fresh = !acts[..<i].contains { ["type", "clear", "say"].contains($0.act["action"]?.str ?? "") }
+                let check: TapCheck
                 if name == "tap" {
-                    switch await checkTap(&act, shot: planned.shot ?? seen, earlierTap: earlierTap) {
-                    case .send: break
-                    case .held(let why):
-                        act["result"] = .str(why)
-                        record(planned.shot, act)
-                        return false
-                    case .ask(let why):  // the code's own check: a tap that pays or cannot be undone
-                        act["result"] = .str("not sent: the user is asked first (\(why))")
-                        record(planned.shot, act)
-                        return try await confirm(why)
-                    }
+                    let checking = now()
+                    check = await checkTap(&act, shot: planned.shot ?? seen, earlierTap: earlierTap, fresh: fresh)
+                    if now() - checking > 1 { DebugLog.write(String(format: "step: tap checks took %.1f s", now() - checking)) }
+                } else if Actions.isEnter(act) {
+                    check = await sendCheck(act, on: planned.shot ?? seen, fresh: fresh)
+                } else {
+                    check = .send
                 }
-                if let note = try await perform(act, aim: earlierTap) { act[note.field] = .str(note.value) }
+                switch check {
+                case .send: break
+                case .held(let why):
+                    act["result"] = .str(why)
+                    record(planned.shot, act)
+                    return false
+                case .ask(let why), .askAlways(let why):  // the code's own check: a tap that pays or cannot be undone, a send
+                    act["result"] = .str("not sent: the user is asked first (\(why))")
+                    record(planned.shot, act)
+                    return try await confirm(why, always: check == .askAlways(why))
+                }
+                if again {
+                    try await phone?.clickAgain()
+                    act["result"] = .str("clicked again at the same spot")
+                } else if let note = try await perform(act, aim: earlierTap) { act[note.field] = .str(note.value) }
                 lastActed = now()
                 let s = lastActed - started
                 timing.hidMs += s * 1000
@@ -1003,6 +1305,7 @@ extension Gestures {
                 }
                 if !(try await tapChanged(seen, &spots, quiet: await still(), confirmed: confirmed)) {
                     verdict(false)
+                    confirmStill(quiet: await still())
                     return false  // skip the rest; the actor looks again
                 }
             }
@@ -1010,9 +1313,11 @@ extension Gestures {
         timing.motionMs = (await quiet?.value.s ?? 0) * 1000
         MainLag.shared.phase = "after gestures: frame and verdict"
         let moving = await still()
+        if let why = speculateBlocker { DebugLog.write("look-ahead off this round: \(why)") }
         if canSpeculate, let screen {
             let earlyStarted = now()
-            await screen.settled(quiet: Self.earlyQuiet, least: Self.earlyLeast, most: 1.5, ignoring: spots, busy: moving)
+            let stood = await screen.settled(quiet: Self.earlyQuiet, least: Self.earlyLeast, most: 1.5, ignoring: spots, busy: moving)
+            _ = await awaitFrameSinceAction()  // the early frame must be from after the action
             timing.frameMs += (now() - earlyStarted) * 1000
             let early = screen.frame
             let mask = spots
@@ -1031,9 +1336,17 @@ extension Gestures {
             } else {
                 near = false
             }
-            let needsLanding = !big && target != nil && !Self.changedNearTarget(near)
-            if !needsLanding {
+            // as in tapResult, a change near the target counts only with a change beyond the pointer: a pointer that
+            // landed just off the target shows up in its box alone, and the look-ahead skipped the landing check and
+            // the aimed press again; the model asked for the same tap and the repeat guard held it twice (12-04,
+            // 13 Pro Notes; user runs: Clock's tab tapped 45 off, twice)
+            let needsLanding = !big && target != nil && !(small && Self.changedNearTarget(near))
+            if !needsLanding { DebugLog.write("look-ahead: early settle \(stood ? "stood" : "moving")") }
+            if needsLanding { DebugLog.write("look-ahead off this round: the tap needs its landing checked") }
+            if !needsLanding, lookAheadStands(stood: stood) {
+                specAfterNearChange = target != nil && !big
                 verdict(small)
+                confirmStill(quiet: busy, final: false)  // before the speculative prompt is built from the steps
                 prepareFrame(early)
                 startSpeculative()
                 let rest = now()
@@ -1045,6 +1358,7 @@ extension Gestures {
                     verdict(await Vision.off { Vision.changed(seen, later, ignore: mask, quiet: busy) })
                     prepareFrame(later)
                 }
+                confirmStill(quiet: busy)  // the rest of the wait is done: a frame that came in it counts now
                 try await timed("follow cache") { try await followCache(seen: seen) }
                 timed("checkpoint") { saveCheckpoint() }
                 return false
@@ -1072,6 +1386,7 @@ extension Gestures {
             pageFrames = steps.last?["action"]?.str == "swipe" ? Array((pageFrames + [now]).suffix(NoteCheck.pageScreens)) : [now]
         }
         verdict(changed)
+        confirmStill(quiet: moving)
         if screen?.frame != frame { prepareFrame(screen?.frame) }
         try await timed("follow cache") { try await followCache(seen: seen) }
         timed("checkpoint") { saveCheckpoint() }
@@ -1091,7 +1406,7 @@ extension Gestures {
         let prompt = actorUserPrompt()
         if let early = try await takeSpeculative(prompt) { return early }
         var reply = ""
-        let checkpoint = checkpointModel == nil ? nil : checkpoints.reason(steps)
+        let checkpoint = checkpointReason
         // An unparseable reply is asked again at temperature 0 with the format first: a warmer retry was worse
         // (2026-11-17 gateway records: 16% off-format at 0, 41% at 0.4-0.8).
         for attempt in 0..<3 {
@@ -1116,7 +1431,7 @@ extension Gestures {
             }
             acts[0]["think_s"] = .num(seconds)
             if lastServed == "handsy-jev" { acts[0]["jev"] = .bool(true) }  // Jev took this step
-            if checkpoints.answered, lastServed != Trial.model { acts[0]["planner"] = .bool(true) }  // a checkpoint round
+            if checkpoints.answered, !Trial.isAgentModel(lastServed) { acts[0]["planner"] = .bool(true) }  // a checkpoint round
             return acts.map { Planned(act: $0, shot: frame) }
         }
         throw Actions.ParseError(message: "actor gave no valid action: \(reply.prefix(200))")

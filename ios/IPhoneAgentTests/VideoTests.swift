@@ -76,6 +76,80 @@ final class VideoTests: XCTestCase {
         XCTAssertEqual(units.map { $0.first! & 0x1f }, [7, 8, 5])
         XCTAssertEqual(units[0], Data([0x67, 1, 2]))
     }
+
+    /// A GOP replay skips the frames no later frame is decoded from (nal_ref_idc 0); never an IDR or a reference P.
+    /// A frozen GOP with the link still up and no video: ask the board to resume, at most every 10 s (case 36).
+    func testAFrozenGOPWithNoVideoAsksTheBoardToResume() {
+        XCTAssertTrue(VideoFeed.frozenResumeDue(frozen: true, resumeMs: 5, unitAge: 4, sinceAsked: 60))
+        XCTAssertFalse(VideoFeed.frozenResumeDue(frozen: false, resumeMs: 5, unitAge: 4, sinceAsked: 60), "not frozen")
+        XCTAssertFalse(VideoFeed.frozenResumeDue(frozen: true, resumeMs: nil, unitAge: 4, sinceAsked: 60), "no place to go on from")
+        XCTAssertFalse(VideoFeed.frozenResumeDue(frozen: true, resumeMs: 5, unitAge: 1, sinceAsked: 60), "video still flows (from the tail)")
+        XCTAssertFalse(VideoFeed.frozenResumeDue(frozen: true, resumeMs: 5, unitAge: 4, sinceAsked: 5), "asked just now")
+    }
+
+    /// A retry of the background renew after the decode path already replayed the GOP into a working session:
+    /// skipped, not a second full replay (2026-11-27: 36 s + 38 s before a run's first frame).
+    func testARenewRetryAfterAReplayThatWorkedIsSkipped() {
+        XCTAssertTrue(H264Decoder.retryNeeded(attempt: 1, replaysAtFirstTry: 3, replays: 3), "the first try always runs")
+        XCTAssertTrue(H264Decoder.retryNeeded(attempt: 2, replaysAtFirstTry: 3, replays: 3), "nothing worked since")
+        XCTAssertFalse(H264Decoder.retryNeeded(attempt: 2, replaysAtFirstTry: 3, replays: 4), "the decode path replayed it")
+    }
+
+    /// A decode failure breaks the reference chain until any IDR; a packet the board lost, only until an IDR stamped
+    /// after it (the GOP resent from the older IDR has the same hole). Frames are held back while it is broken.
+    func testTheReferenceChainBreaksAndMendsOnlyOnAKeyframeFromAfterTheLoss() {
+        var chain = RefChain()
+        XCTAssertTrue(chain.whole)
+        XCTAssertTrue(chain.breakOff("decode failed -12909"))
+        XCTAssertFalse(chain.whole)
+        XCTAssertFalse(chain.breakOff("decode callback status -12909"), "already broken: not a new break")
+        XCTAssertEqual(chain.why, "decode failed -12909")
+        XCTAssertTrue(chain.idr(at: 10), "any IDR mends a decode failure")
+        XCTAssertTrue(chain.whole)
+        XCTAssertFalse(chain.idr(at: 20), "whole: nothing to mend")
+
+        XCTAssertTrue(chain.breakOff("the board lost 1 AirPlay video packet", after: 5_000, lastIDR: 1_000))
+        XCTAssertFalse(chain.idr(at: 1_000), "the board's GOP from its older IDR still has the hole")
+        XCTAssertFalse(chain.idr(at: 5_000))
+        XCTAssertFalse(chain.breakOff("the board lost 2 AirPlay video packets", after: 7_000, lastIDR: 1_000))
+        XCTAssertEqual(chain.after, 7_000, "a later loss needs an IDR after it too")
+        XCTAssertFalse(chain.idr(at: 6_000))
+        XCTAssertTrue(chain.idr(at: 7_500))
+        XCTAssertTrue(chain.whole)
+    }
+
+    /// The loss may be from before an IDR decoded since the previous status: that IDR mended it, so no break (holding
+    /// the picture until the next IDR would cost minutes on a still screen). No IDR yet, or an older one: a break.
+    func testABoardLossBeforeTheNewestKeyframeIsNoBreak() {
+        var chain = RefChain()
+        XCTAssertFalse(chain.breakOff("lost", after: 5_000, lastIDR: 5_200))
+        XCTAssertTrue(chain.whole)
+        XCTAssertTrue(chain.breakOff("lost", after: 5_000, lastIDR: nil))
+        var other = RefChain()
+        XCTAssertTrue(other.breakOff("lost", after: nil, lastIDR: 9_000), "no time for the loss: break, any IDR mends")
+        XCTAssertTrue(other.idr(at: 1))
+    }
+
+    /// The board's `lost` going up between statuses is a loss; the first status, a missing field or a board that
+    /// restarted (counting from 0 again) is not.
+    func testTheBoardsLostCountGoingUpIsALoss() {
+        XCTAssertTrue(VideoFeed.boardLost(previous: 3, now: 4))
+        XCTAssertFalse(VideoFeed.boardLost(previous: 4, now: 4))
+        XCTAssertFalse(VideoFeed.boardLost(previous: nil, now: 4), "the first status")
+        XCTAssertFalse(VideoFeed.boardLost(previous: 4, now: nil), "older firmware, or a status without it")
+        XCTAssertFalse(VideoFeed.boardLost(previous: 9, now: 0), "the board restarted")
+    }
+
+    func testReplaySkipsOnlyUnreferencedSlices() {
+        let start: [UInt8] = [0, 0, 0, 1]
+        func unit(_ headers: [UInt8]) -> Data { Data(headers.flatMap { start + [$0, 0x88, 0x84] }) }
+        XCTAssertTrue(H264Decoder.unreferenced(unit([0x01])))           // P slice, nal_ref_idc 0
+        XCTAssertFalse(H264Decoder.unreferenced(unit([0x41])))          // P slice, referenced
+        XCTAssertFalse(H264Decoder.unreferenced(unit([0x65])))          // IDR
+        XCTAssertFalse(H264Decoder.unreferenced(unit([0x09, 0x06])))    // no slice at all
+        XCTAssertFalse(H264Decoder.unreferenced(unit([0x01, 0x21])))    // one of two slices referenced
+        XCTAssertTrue(H264Decoder.unreferenced(unit([0x09, 0x01, 0x01])))
+    }
 }
 
 
@@ -240,6 +314,75 @@ final class VideoTests: XCTestCase {
     }
 }
 
+/// The harness's `-freeze-video SECONDS [stall|frozen|black]` (debug builds only): how each mode stops the video, so
+/// FrameLag's frozen ask and BlackStall can be reproduced on a test phone.
+/// `-video-reconnect` counts the frames shown after it that are not the still screen before it.
+final class HarnessReconnectTests: XCTestCase {
+    func testOnlyFramesOtherThanTheScreenBeforeCount() {
+        let before = Data([1]), same = Data([1]), older = Data([2])
+        XCTAssertEqual(HarnessReconnect.summary(before: before, shown: [] , changed: { $0 != $1 }), "0 frames shown, 0 of them not the screen before")
+        XCTAssertEqual(HarnessReconnect.summary(before: before, shown: [older, same], changed: { $0 != $1 }),
+                       "2 frames shown, 1 of them not the screen before")
+    }
+}
+
+@MainActor final class HarnessFreezeTests: XCTestCase {
+    override func tearDown() { VideoFeed.harnessFreeze = .init(); super.tearDown() }
+
+    func testStallDropsFramesButSnapsStillGoToTheBoard() async {
+        let device = FrameDevice(), feed = VideoFeed()
+        feed.device = device
+        feed.show(Data([1]), width: 10, height: 20)
+        feed.harnessFreeze(60, mode: .stall)
+        var sent: [String] = []
+        device.onSend = { sent.append($0) }
+        feed.show(Data([2]), width: 10, height: 20)
+        XCTAssertEqual(feed.frame, Data([1]), "a decoded frame is dropped")
+        _ = try? await feed.snap(decodeWait: 0.02)
+        XCTAssertEqual(sent, ["snap"])
+        XCTAssertFalse(feed.frozen)
+    }
+
+    func testFrozenRefusesTheFirstSnapAndStaysFrozenUntilTheEnd() async {
+        let device = FrameDevice(), feed = VideoFeed()
+        feed.device = device
+        feed.show(Data([1]), width: 10, height: 20)
+        feed.harnessFreeze(60, mode: .frozen)
+        XCTAssertFalse(feed.frozen, "only a snap finds the buffer frozen")
+        var sent: [String] = []
+        device.onSend = { sent.append($0) }
+        do {
+            _ = try await feed.snap(decodeWait: 0.02)
+            XCTFail("the snap must get the board's frozen answer")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("video frozen"))
+        }
+        XCTAssertEqual(sent, [], "answered as the board would, not sent")
+        XCTAssertTrue(feed.frozen)
+        XCTAssertFalse(feed.live)
+        VideoFeed.harnessFreeze.until = now() - 1
+        XCTAssertFalse(feed.frozen, "the freeze's end ends it")
+    }
+
+    func testBlackShowsABlackFrameAndIsFrozenAtOnce() {
+        let feed = VideoFeed()
+        feed.show(ProtectedScreenTests.jpeg(gray: 0.5), width: 60, height: 130)
+        feed.harnessFreeze(60, mode: .black)
+        XCTAssertTrue(Vision.black(feed.frame ?? Data()))
+        XCTAssertTrue(feed.frozen)
+        feed.show(ProtectedScreenTests.jpeg(gray: 0.5), width: 60, height: 130)
+        XCTAssertTrue(Vision.black(feed.frame ?? Data()), "frames after it are dropped")
+    }
+
+    func testTheBoardsOwnFrozenFlagStillCounts() {
+        let feed = VideoFeed()
+        feed.frozen = true
+        XCTAssertTrue(feed.frozen)
+        feed.frozen = false
+        XCTAssertFalse(feed.frozen)
+    }
+}
+
 @MainActor private final class FrameDevice: HIDDevice {
     var links = 1
     var connected = true
@@ -321,8 +464,8 @@ final class VideoReorderTests: XCTestCase {
 }
 
 @MainActor final class StillScreenTests: XCTestCase {
-    override func setUp() async throws { StepWaits.reset(); StepWaits.lastMoving = -1000 }
-    override func tearDown() async throws { StepWaits.reset(); StepWaits.lastMoving = -1000 }
+    override func setUp() async throws { StepWaits.reset(); StepWaits.lastMoving = -1000; StepWaits.movingSteps = 0 }
+    override func tearDown() async throws { StepWaits.reset(); StepWaits.lastMoving = -1000; StepWaits.movingSteps = 0 }
 
     /// A screen that changes on every frame (a video playing): one full wait per step, then short ones.
     func testMovingScreenWaitsInFullOncePerStep() async {
@@ -341,13 +484,34 @@ final class VideoReorderTests: XCTestCase {
         StepWaits.reset()  // the next step: the screen was moving a moment ago, so its first wait is shorter
         start = now()
         await screen.settled(quiet: 0.5, least: 0.3, most: 3)
-        XCTAssertEqual(now() - start, StepWaits.recentCap, accuracy: 0.4)
-        XCTAssertTrue(StepWaits.moving, "and the later waits of that step are short again")
+        XCTAssertLessThanOrEqual(now() - start, StepWaits.recentCap + 0.4)
+        XCTAssertTrue(StepWaits.moving || StepWaits.alwaysMoving, "and the later waits of that step are short again")
         StepWaits.reset()
-        StepWaits.lastMoving = -1000  // long after: a full wait again
+        StepWaits.lastMoving = -1000  // long after, on another screen (a still moment ended the streak): a full wait again
+        StepWaits.movingSteps = 0
         start = now()
         await screen.settled(quiet: 0.5, least: 0.3, most: 3)
         XCTAssertGreaterThan(now() - start, 2.9)
+    }
+
+    /// A screen that has not stood still for two steps (a game): from the third step on, the first wait is short
+    /// too (2026-11-26, Kingdom Rush: 3-7 s per step); a still moment ends that.
+    func testAScreenThatNeverStopsGetsShortWaitsFromTheFirst() async {
+        let screen = FakeStillScreen()
+        let feeding = Task { while !Task.isCancelled { screen.changed = now(); try? await Task.sleep(nanoseconds: 50_000_000) } }
+        for _ in 0..<StepWaits.alwaysAfter {
+            StepWaits.reset()
+            await screen.settled(quiet: 0.5, least: 0.3, most: 3)
+        }
+        XCTAssertTrue(StepWaits.alwaysMoving)
+        StepWaits.reset()
+        let start = now()
+        await screen.settled(quiet: 0.5, least: 0.3, most: 3)
+        XCTAssertLessThan(now() - start, StepWaits.movingCap + 0.4)
+        feeding.cancel()
+        screen.changed = now() - 10  // it stands still now
+        await screen.settled(quiet: 0.5, least: 0.3, most: 3)
+        XCTAssertFalse(StepWaits.alwaysMoving)
     }
 
     /// A short wait that runs out (the pointer's own small caps) says nothing about the screen.
@@ -459,11 +623,13 @@ final class VideoReorderTests: XCTestCase {
     }
 }
 
-/// The model's copy: an iPhone's exactly as before (540 px wide); an iPad's within a pixel budget, untouched below it.
+/// The model's copy: an iPhone's 540 px on its short side (wide in portrait, high in landscape); an iPad's within a pixel budget, untouched below it.
 final class ModelImageTests: XCTestCase {
     func testIPhoneCopyIs540Wide() throws {
         XCTAssertEqual(try Self.shrunk(718, 1560, nil)[0], 540, accuracy: 1)
-        XCTAssertEqual(try Self.shrunk(1080, 750, nil), [540, 375], "the width cap that left a landscape iPad unreadable")
+        let turned = try Self.shrunk(1560, 718, nil)  // a landscape app: 540 on the short side, as many pixels as portrait
+        XCTAssertEqual(turned[1], 540, accuracy: 1)
+        XCTAssertEqual(turned[0], 1173, accuracy: 2)
     }
 
     func testIPadCopyKeepsAPixelBudget() throws {
@@ -499,5 +665,69 @@ final class ModelImageTests: XCTestCase {
         CGImageDestinationAddImage(dest, try XCTUnwrap(ctx.makeImage()), [kCGImageDestinationLossyCompressionQuality: 1.0] as CFDictionary)
         XCTAssertTrue(CGImageDestinationFinalize(dest))
         return out as Data
+    }
+}
+
+/// The `vdiag` line: one per 5 s window while a run goes, counts from zero each window (BLE vs USB HID freezes).
+final class VideoDiagTests: XCTestCase {
+    func testOneLinePerWindowWithItsOwnCounts() {
+        var d = VideoDiag()
+        XCTAssertNil(d.tick(at: 100, active: true, hid: "ble", via: "wifi", frozen: false), "the first tick opens the window")
+        d.units += 3
+        d.seqDrops += 2
+        d.shown(at: 101)
+        d.shown(at: 101.2)
+        d.shown(at: 103.7)
+        d.decodeError()
+        d.sessionLost()
+        XCTAssertNil(d.tick(at: 104, active: true, hid: "ble", via: "wifi", frozen: false))
+        XCTAssertEqual(d.tick(at: 105, active: true, hid: "ble", via: "wifi", frozen: true),
+                       "vdiag: hid ble via wifi, 5 s: units 3, frames 3, max frame gap 2.5 s, frame age 1.3 s, seq drops 2, decode errors 1, session lost 1, fz 1")
+        // nothing shown in the next window: the gap is the frame's age, the counts start over
+        XCTAssertEqual(d.tick(at: 110, active: true, hid: "usb", via: "ble", frozen: false),
+                       "vdiag: hid usb via ble, 5 s: units 0, frames 0, max frame gap 6.3 s, frame age 6.3 s, seq drops 0, decode errors 0, session lost 0, fz 0")
+    }
+
+    func testNoLineWithoutARunAndNoFrameYet() {
+        var d = VideoDiag()
+        XCTAssertNil(d.tick(at: 0, active: false, hid: "ble", via: "wifi", frozen: false))
+        XCTAssertNil(d.tick(at: 10, active: false, hid: "ble", via: "wifi", frozen: false))
+        XCTAssertNil(d.tick(at: 20, active: true, hid: "ble", via: "wifi", frozen: false))
+        XCTAssertEqual(d.tick(at: 26, active: true, hid: "ble", via: "wifi", frozen: false),
+                       "vdiag: hid ble via wifi, 6 s: units 0, frames 0, max frame gap 6.0 s, frame age -, seq drops 0, decode errors 0, session lost 0, fz 0")
+        XCTAssertNil(d.tick(at: 27, active: false, hid: "ble", via: "wifi", frozen: false), "the run ended")
+        XCTAssertNil(d.tick(at: 40, active: true, hid: "ble", via: "wifi", frozen: false), "a new run opens a new window")
+    }
+
+    func testHIDTransportFromStatus() throws {
+        XCTAssertEqual(try XCTUnwrap(BoardStatus.decode(Data(#"{"usb":"ok"}"#.utf8))).hidTransport, "usb")
+        XCTAssertEqual(try XCTUnwrap(BoardStatus.decode(Data(#"{"hid":"ok","usb":"off"}"#.utf8))).hidTransport, "ble")
+        XCTAssertEqual(try XCTUnwrap(BoardStatus.decode(Data(#"{"hidm":"usb","usb":"ok"}"#.utf8))).hidTransport, "usb")
+        XCTAssertEqual(try XCTUnwrap(BoardStatus.decode(Data(#"{"hidm":"ble","hid":"ok"}"#.utf8))).hidTransport, "ble")
+    }
+
+    func testBusySpotLearnsOnlyARepeatingSmallSpot() {
+        var spot = BusySpot()
+        let banner = CGRect(x: 0.4, y: 0.3, width: 0.12, height: 0.12)  // a spinner or small ad: at most 2% of the screen
+        XCTAssertNil(spot.repeating([banner]))  // the first two changes there still count
+        XCTAssertNil(spot.repeating([banner.offsetBy(dx: 0.01, dy: 0)]))
+        XCTAssertEqual(spot.repeating([banner])?.contains(banner), true)
+        var toggle = BusySpot()  // a button-size change over 2% (a switch flipped by the run) is never set aside
+        let row = CGRect(x: 0.05, y: 0.3, width: 0.9, height: 0.15)
+        XCTAssertNil(toggle.repeating([row])); XCTAssertNil(toggle.repeating([row])); XCTAssertNil(toggle.repeating([row]))
+        var other = BusySpot()  // different places each time: a page loading, nothing set aside
+        XCTAssertNil(other.repeating([CGRect(x: 0, y: 0.1, width: 0.2, height: 0.1)]))
+        XCTAssertNil(other.repeating([CGRect(x: 0, y: 0.5, width: 0.2, height: 0.1)]))
+        XCTAssertNil(other.repeating([CGRect(x: 0.6, y: 0.8, width: 0.2, height: 0.1)]))
+        var big = BusySpot()  // a big change in between resets the count
+        XCTAssertNil(big.repeating([banner])); XCTAssertNil(big.repeating(nil))
+        XCTAssertNil(big.repeating([banner])); XCTAssertNil(big.repeating([banner]))
+        var caret = BusySpot()  // a blinking caret: set aside at its second change
+        let bar = CGRect(x: 0.3, y: 0.2, width: 0.01, height: 0.04)
+        XCTAssertNil(caret.repeating([bar]))
+        XCTAssertNotNil(caret.repeating([bar]))
+        var wide = BusySpot()  // a spot over a fifth of the screen is never set aside
+        let video = CGRect(x: 0, y: 0.2, width: 1, height: 0.3)
+        for _ in 0..<4 { XCTAssertNil(wide.repeating([video])) }
     }
 }

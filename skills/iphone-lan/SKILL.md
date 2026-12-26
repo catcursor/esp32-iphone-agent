@@ -16,7 +16,7 @@ description: 通过 USB 配对过的 ESP32 在局域网控制真实 iPhone、获
 
 ## 校准与换机
 
-首次使用，或同一块板改接另一部 iPhone 时，打开静止的竖屏页面，保持镜像开启、辅助触控光标可见，运行 `esp32agent calibrate`。校准文件按板子 ID 保存在电脑上，两部手机即使截图宽高一样，换机后也要重新测量。Windows 默认位置为 `%APPDATA%\esp32agent\calibration-<板子ID>.json`，可用 `ESP32AGENT_HOME` 指定目录。
+首次使用，或同一块板改接另一部 iPhone 时，打开静止的竖屏页面，保持镜像开启、辅助触控光标可见，运行 `esp32agent calibrate`。校准文件按板子 ID 和上报的机型保存在电脑上，未上报机型时只用板子 ID，两部手机即使截图宽高一样，换机后也要重新测量。Windows 默认位置为 `%APPDATA%\esp32agent\calibration-<板子ID>-<机型>.json`，可用 `ESP32AGENT_HOME` 指定目录。
 
 CLI 分别以左边缘和上边缘为基准，对每个轴比较同一距离一次移动与分五次移动的落点。返回的 `data.strokes.x.offset_px` 和 `data.strokes.y.offset_px` 是每增加一次移动带来的像素差。CLI 自动补偿，点按时原样传入本帧 OCR 的 `tap.x,tap.y`。
 

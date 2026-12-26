@@ -21,6 +21,19 @@ import XCTest
                        ["fail", "help", "takeover", "done"])
     }
 
+    /// iOS 16 aborts when a cover is presented from another one's dismissal: a review swapped for another run's,
+    /// or "Send diagnostics?" set while the review closes, waits until the closing cover is gone and has settled.
+    func testRootModalsMovingWhileACoverComesOrGoes() {
+        let now = Date()
+        let old = now.addingTimeInterval(-5)
+        XCTAssertFalse(RootModal.moving(wanted: [], onScreen: [], appearedAt: old, now: now))
+        XCTAssertFalse(RootModal.moving(wanted: [.review], onScreen: [.review], appearedAt: old, now: now))
+        XCTAssertTrue(RootModal.moving(wanted: [], onScreen: [.review], appearedAt: old, now: now))  // closing
+        XCTAssertTrue(RootModal.moving(wanted: [.review], onScreen: [], appearedAt: old, now: now))  // coming up
+        XCTAssertTrue(RootModal.moving(wanted: [.review], onScreen: [.review], appearedAt: now.addingTimeInterval(-0.2), now: now))
+        XCTAssertTrue(RootModal.moving(wanted: [.setup], onScreen: [.review], appearedAt: old, now: now))
+    }
+
     func testRiskyStepWaitsForTheUsersOK() async {
         let model = SystemRecorder { n in
             switch n {
@@ -38,6 +51,48 @@ import XCTest
         XCTAssertEqual(agent.steps.map { $0["action"]?.str }, ["confirm", "confirmed", "done"])
     }
 
+    /// The user said no to a delete and the model gave up on it: the run stops as the user's choice, with no help
+    /// panel (Skip and Take over had nothing to act on, and each answer only brought the same fail back).
+    func testAFailOnTheUsersNoStopsWithoutAskingForHelp() async {
+        let model = SystemRecorder { n in
+            switch n {
+            case 1: return "1. delete them"
+            case 2: return "THINK: delete\nDO: confirm delete the 5 selected photos"
+            default: return "THINK: the user said no\nDO: fail the user declined the delete"
+            }
+        }
+        let agent = AgentLoop(phone: FakeGestures(), screen: FakeScreen(), actor: model, planner: model, trace: nil)
+        agent.askMode = .risky
+        var helped = 0
+        agent.onConfirm = { _ in .skip }
+        agent.onHelp = { _ in helped += 1; return .skip }
+        await agent.run()
+        XCTAssertEqual(helped, 0)
+        XCTAssertEqual(agent.steps.last?["action"]?.str, "stopped")
+        XCTAssertEqual(agent.steps.last?["by"]?.str, "declined")
+        XCTAssertEqual(agent.steps.map { $0["action"]?.str }, ["confirm", "skipped", "fail", "stopped"])
+        let end = RunEnd(steps: agent.steps, moves: 1, calls: 3, firmware: nil)
+        XCTAssertEqual(end.reason, .userStop)
+        XCTAssertEqual(end.outcome, "stopped")
+    }
+
+    /// Only a fail right after the user's no stops the run: a yes, a screen change or a help answer in between, or a
+    /// guard's own fail (no frame), still asks for help as before.
+    func testOnlyAFailRightAfterTheUsersNoCountsAsDeclined() {
+        let no: JObject = ["action": .str("skipped"), "confirmed_by": .str("user"), "reason": .str("the user said no, do not do this: delete")]
+        let fail: JObject = ["action": .str("fail"), "reason": .str("the user declined")]
+        let still: JObject = ["action": .str("open"), "app": .str("Photos"), "changed": .bool(false)]
+        let moved: JObject = ["action": .str("tap"), "x": .num(1), "y": .num(2), "changed": .bool(true)]
+        XCTAssertTrue(AgentLoop.failsOnDecline([no, fail]))
+        XCTAssertTrue(AgentLoop.failsOnDecline([no, still, fail]))
+        XCTAssertFalse(AgentLoop.failsOnDecline([no, moved, fail]), "the screen moved on: another reason")
+        XCTAssertFalse(AgentLoop.failsOnDecline([no, ["action": .str("confirmed"), "reason": .str("yes")], fail]))
+        XCTAssertFalse(AgentLoop.failsOnDecline([no, ["action": .str("help")], ["action": .str("skipped"), "reason": .str("skip")], fail]))
+        XCTAssertFalse(AgentLoop.failsOnDecline([["action": .str("skipped"), "confirmed_by": .str("policy")], fail]), "nobody answered")
+        XCTAssertFalse(AgentLoop.failsOnDecline([no, ["action": .str("fail"), "reason": .str(FrameLag.reason)]]), "a guard's fail")
+        XCTAssertFalse(AgentLoop.failsOnDecline([still, fail]))
+    }
+
     func testPaymentsOnlyLetsASendGoOnWithoutAsking() async {
         let model = SystemRecorder { n in n == 1 ? "1. send it" : n == 2 ? "THINK: send\nDO: confirm send the message to Anna" : "THINK: sent\nDO: done sent" }
         let agent = AgentLoop(phone: FakeGestures(), screen: FakeScreen(), actor: model, planner: model, trace: nil)
@@ -49,13 +104,87 @@ import XCTest
         XCTAssertEqual(agent.steps.map { $0["action"]?.str }, ["confirm", "confirmed", "done"])
     }
 
+    /// A reply the agent wrote itself waits for a yes even in Payments only (2026-12-07); the task's own words go on.
+    func testASendOfTheAgentsOwnWordsWaitsForTheUser() async {
+        for (task, waits) in [("Reply to Anna", true), ("Tell Anna see you at 7", false)] {
+            let model = SystemRecorder { n in
+                switch n {
+                case 1: return "1. reply"
+                case 2: return "THINK: write it\nDO: type see you at 7"
+                case 3: return "THINK: send\nDO: confirm send the message to Anna"
+                default: return "THINK: sent\nDO: done sent"
+                }
+            }
+            let agent = AgentLoop(phone: FakeGestures(), screen: FakeScreen(), actor: model, planner: model, trace: nil)
+            agent.askMode = .payments
+            agent.askComposedSends = true
+            agent.task = task
+            var asked: [String] = []
+            agent.onConfirm = { reason in asked.append(reason); return .resume }
+            await agent.run()
+            XCTAssertEqual(asked.count, waits ? 1 : 0, task)
+            if waits { XCTAssertTrue(asked[0].contains("see you at 7"), asked[0]) }
+        }
+        XCTAssertNil(AgentLoop.composedSend(task: "跟张三说我晚点到", steps: [["action": .str("type"), "text": .str("我晚点到")]]))
+        // From a chat, the task is the chat model's: its example text is the agent's words, not the user's
+        let written = "给张三发一句生日祝福，例如「生日快乐，天天开心！」"
+        let typed: [JObject] = [["action": .str("type"), "text": .str("生日快乐，天天开心！")]]
+        XCTAssertNil(AgentLoop.composedSend(task: written, steps: typed))
+        XCTAssertEqual(AgentLoop.composedSend(task: "给张三发一句生日祝福", steps: typed), "生日快乐，天天开心！")
+        XCTAssertNil(AgentLoop.composedSend(task: "跟张三说生日快乐天天开心", steps: typed))  // the user wrote it
+        XCTAssertEqual(AgentLoop.composedSend(task: "回复张三", steps: [["action": .str("type"), "text": .str("好的，马上到")]]), "好的，马上到")
+        XCTAssertNil(AgentLoop.composedSend(task: "回复张三", steps: []))  // nothing typed: not known, as before
+    }
+
+    /// A run from a chat card asks before sending the text the chat's model put in the task: with the switch on,
+    /// "send a few kind words" from the chat used to go out unasked, as the task (the model's) held the words.
+    func testAChatTasksWrittenMessageWaitsForTheUser() async {
+        for (words, waits) in [("Send Anna a few kind words", true), ("Tell Anna you did great today", false), (nil, false)] {
+            let model = SystemRecorder { n in
+                switch n {
+                case 1: return "1. write"
+                case 2: return "THINK: write it\nDO: type You did great today"
+                case 3: return "THINK: send\nDO: confirm send the message to Anna"
+                default: return "THINK: sent\nDO: done sent"
+                }
+            }
+            let agent = AgentLoop(phone: FakeGestures(), screen: FakeScreen(), actor: model, planner: model, trace: nil)
+            agent.askMode = .payments
+            agent.askComposedSends = true
+            agent.task = "Send Anna a kind message, for example: \"You did great today\""  // the chat's model wrote it
+            agent.userWords = words
+            var asked: [String] = []
+            agent.onConfirm = { reason in asked.append(reason); return .resume }
+            await agent.run()
+            XCTAssertEqual(asked.count, waits ? 1 : 0, words ?? "typed task")
+        }
+    }
+
     func testAskModesPickWhichConfirmsWait() {
         XCTAssertTrue(AskMode.payments.asks("pay 9.99 for the order"))
         XCTAssertTrue(AskMode.payments.asks("确认支付 12 元"))
         XCTAssertFalse(AskMode.payments.asks("send the message to Anna"))
-        XCTAssertFalse(AskMode.payments.asks("delete the laptop photo"))  // "tip" inside a word does not count
-        XCTAssertTrue(AskMode.risky.asks("delete the photo"))
+        XCTAssertFalse(AskMode.payments.asks("send the laptop photo"))  // "tip" inside a word does not count
+        XCTAssertTrue(AskMode.risky.asks("send the photo"))
         XCTAssertFalse(AskMode.never.asks("pay 9.99"))
+    }
+
+    /// A step that cannot be undone is the user's to decide in every mode.
+    func testWhatCannotBeUndoneWaitsInEveryMode() {
+        for mode in AskMode.allCases {
+            XCTAssertTrue(mode.asks("delete empty Recently Deleted, 12 photos"), "\(mode)")
+            XCTAssertTrue(mode.asks("approve the travel claim of 120 yuan"), "\(mode)")
+            XCTAssertTrue(mode.asks("call answer the incoming call"), "\(mode)")
+            XCTAssertTrue(mode.asks("consent accept the game's privacy terms"), "\(mode)")
+            XCTAssertTrue(mode.asks("清空最近删除的照片"), "\(mode): no kind, but it reads as one")
+            XCTAssertTrue(mode.asks("在钉钉里同意这条报销"), "\(mode)")
+        }
+        XCTAssertEqual(AskMode.kind("delete: the note"), .delete)
+        XCTAssertEqual(AskMode.kind("Pay 9.99"), .pay)
+        XCTAssertNil(AskMode.kind("tap the blue button"))
+        XCTAssertFalse(AskMode.payments.asks("send the message to Anna"))
+        XCTAssertTrue(AskMode.payments.asks("pay 9.99"))
+        XCTAssertFalse(AskMode.never.asks("send the message to Anna"))
     }
 
     func testStopFromAConfirmEndsTheRun() async {
@@ -75,9 +204,13 @@ import XCTest
     }
 
     func testRoundsThatChangeNothingAskTheUserInsteadOfRunningOn() async {
+        let frameLagAfter = FrameLag.after
+        FrameLag.after = .max  // frames never come here on purpose: this tests the guard behind FrameLag
+        defer { FrameLag.after = frameLagAfter }
         let model = SystemRecorder { _ in "THINK: try\nDO: tap 500 500" }  // the fake screen never changes
         let screen = FakeScreen()
         screen.frame = AgentTests.jpeg()
+        screen.updated = 1  // no frame after any action: an unknown result, which StillRepeat never counts
         let agent = AgentLoop(phone: FakeGestures(), screen: screen, actor: model, planner: model, trace: nil,
                               maxStalls: 3)
         var asked: [String] = []

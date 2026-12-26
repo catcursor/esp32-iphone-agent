@@ -31,7 +31,7 @@
 
 `esp32agent calibrate` 以屏幕左边和上边的直边作为参考，分别测量 X、Y 两轴。每个轴把同一指令距离一次走完，再分五次走完。两次实测距离之差除以四，就是每多发一次移动产生的像素偏差。结果见 `data.strokes.x` 和 `data.strokes.y`。程序用测得的比例和偏差计算实际发送的移动量。
 
-校准文件按**板子 ID** 保存在电脑。同一块板换接另一部 iPhone，即使截图宽高相同，也应重新运行 `esp32agent calibrate`。Windows 默认文件为 `%APPDATA%\esp32agent\calibration-<板子ID>.json`。首次位置手势前，程序会核对两个落点，画面尺寸改变后再核对。要单独查看目标位置、实际落点和误差，运行 `esp32agent calibrate --verify`。
+校准文件按板子 ID 和手机上报的机型保存在电脑，未上报机型时只用板子 ID。同一块板换接另一部 iPhone，即使截图宽高相同，也应重新运行 `esp32agent calibrate`。Windows 默认文件为 `%APPDATA%\esp32agent\calibration-<板子ID>-<机型>.json`。首次位置手势前，程序会核对两个落点，画面尺寸改变后再核对。要单独查看目标位置、实际落点和误差，运行 `esp32agent calibrate --verify`。
 
 ## 其他常用操作
 

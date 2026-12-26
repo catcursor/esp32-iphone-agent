@@ -27,7 +27,7 @@ Linux x64 版 RapidOCR 要求 glibc 2.38 或更高版本，适用于 Debian 13 �
 
 每个 `data.ocr.items[]` 都包含识别文字 `text`、文字框 `box`、中心点 `center` 和可直接传给 `io tap X,Y` 的点按坐标 `tap`。大模型自行选择是否使用文字框，可用周围内容分辨同名文字，或直接看图定位图标。`--output -` 将图片写到标准输出，OCR 元数据写到标准错误。若 `data.freshness.status` 为 `unconfirmed`，电脑可能正在重连后回放较早的画面，或尚未收到上一动作后的新帧。在同一会话重新截图，等状态为 `current` 后再选点。
 
-首次使用或同一块板换接另一部 iPhone 时，在静止的竖屏页面运行 `esp32agent calibrate`。它在每个轴上分别测量同一距离一次移动和分五次移动的落点，按板子 ID 在电脑保存映射，并返回 `data.span` 和 `data.strokes`。每个轴列出指令距离（鼠标单位）、两次实测距离（像素）和每多发一次移动的偏差（像素）。程序会在发送移动时自动补偿。
+首次使用或同一块板换接另一部 iPhone 时，在静止的竖屏页面运行 `esp32agent calibrate`。它在每个轴上分别测量同一距离一次移动和分五次移动的落点，按板子 ID 和上报的机型在电脑保存映射，并返回 `data.span` 和 `data.strokes`。每个轴列出指令距离（鼠标单位）、两次实测距离（像素）和每多发一次移动的偏差（像素）。程序会在发送移动时自动补偿。
 
 会话首次执行位置手势前会核对两个落点，画面尺寸改变后重新核对。若需查看逐点的目标、实测位置及误差，运行 `esp32agent calibrate --verify`。两条命令都需要实时镜像和可见的光标。
 
@@ -72,6 +72,7 @@ Linux x64 版 RapidOCR 要求 glibc 2.38 或更高版本，适用于 Debian 13 �
 | `report --intent NAME [--screenshots]` | 准备一封邮件，把一个意图发给开发者（见下文）；需要交互 |
 | `upgrade [--check] [--force]` | 安装最新版本（`--check`：`current`、`latest`、`update_available`） |
 | `mcp` | stdio 上的 MCP 服务器 |
+| `serve [--listen ADDR] [--relay URL]`、`serve token` | 让另一台电脑上的 Agent 使用这些 MCP 工具（见[远程 Agent](#远程-agent)） |
 | `skill install` | 把 Agent 技能写到 `~/.claude/skills/esp32agent/` |
 | `daemon [stop]`、`version` | |
 
@@ -82,6 +83,24 @@ Linux x64 版 RapidOCR 要求 glibc 2.38 或更高版本，适用于 Debian 13 �
 ## 接入 Agent
 
 将仓库的 `skills/iphone-lan` 复制到 Codex 技能目录。默认是 `~/.codex/skills/iphone-lan`。Claude Code 可运行 `esp32agent skill install` 安装内置英文技能。两者都直接调用 CLI。使用其他集成时也可运行 `esp32agent mcp`。
+
+## 远程 Agent
+
+板子通过蓝牙连接手机旁边那台电脑，所以 CLI 跑在那台电脑上。`esp32agent serve` 让别处的 Agent（另一台电脑、云端 Agent）也能用同样的 MCP 工具：
+
+```sh
+esp32agent serve                                  # HTTP 上的 MCP：http://127.0.0.1:7300/mcp
+esp32agent serve --listen 0.0.0.0:7300            # 局域网可访问（或放在你的 VPN 后面）
+esp32agent serve --relay https://relay.example/p  # 主动连到中继：不开端口，NAT 后面也能用
+esp32agent serve token                            # 每个请求都要带的 token
+claude mcp add --transport http esp32agent http://HOST:7300/mcp --header "Authorization: Bearer TOKEN"
+```
+
+- 每个请求都要带 `Authorization: Bearer <token>`。token 取 `ESP32AGENT_SERVE_TOKEN`，没有就第一次运行时生成，存在配置目录的 `serve-token`（只有你能读）。浏览器发来的、`Origin` 不是 localhost 的请求会被拒绝。
+- HTTP 用的是 MCP 的 Streamable HTTP 传输：往 `/mcp` POST 一条 JSON-RPC 消息，回复是 JSON。
+- 中继：CLI 长轮询 `GET URL/next`（200 返回 `{"id": "...", "message": <JSON-RPC>}`，超时没有消息返回 204），执行后把回复 POST 到 `URL/reply/<id>`，都带 token。任何遵守这个约定的服务器都可以当中继。中继不可用时 1 秒后重试，每次翻倍，最多 30 秒。
+- 同一时间只执行一个工具调用，两个 Agent 的点击不会交错；所有操作照常记进 `history`。
+- Agent 会看到手机屏幕：给它一台你不介意它看到的手机和账号。
 
 ## 历史记录和意图
 
@@ -96,6 +115,26 @@ iOS App 把用户告诉它的内容（偏好、事实、某个 App 怎么用）�
 ## 把意图分享给开发者（可选）
 
 `esp32agent report --intent NAME [--screenshots]` 可以帮助大家改进意图。它只能在你亲自输入的终端里运行（Agent 调用不了，也没有对应的 MCP 工具）。它会在临时目录写一个脱敏的 `.intent`：输入过的文字变成 `•••`，IP 地址会被删掉；加 `--screenshots` 时，每张截图顶部 7%（状态栏、通知）会被涂黑，并缩到 480 像素宽，画面上的其他文字仍然看得清。它会先列出文件里的全部内容（名称、提示词、提示、步骤数、截图、路径），你输入 `y` 才会继续：然后在你的邮件 App 里打开一封发给 `intents@manina.ai` 的邮件，并显示这个文件。附上文件后由你自己发送；esp32agent 不会自己发送任何东西。
+
+## Android 手机
+
+板子刷了 Android 固件（`hardware/flash.sh --android`，见 `docs/bluetooth-hid.md`）后，同样的命令可以操作装了 Manina App
+的 Android 手机。Android 不支持 AirPlay，所以由 App 自己共享屏幕：
+
+1. 在 App 里把板子和手机配对；板子上电 3 分钟内运行 `esp32agent pair`。
+2. 在 App 里打开「设置 › 板子 › 电脑（CLI）」，打开**与电脑共享屏幕**，点**开始共享**，并同意 Android 的录屏弹窗（每次都会问）。
+   共享期间会显示一条带「停止」的通知。
+3. 让电脑连接手机所在的 Wi-Fi。`esp32agent screenshot` 会连接手机并保存它的屏幕。
+
+- **信任。** 每次共享，App 都生成一个新密钥，连同手机的局域网地址，通过已绑定的蓝牙连接留在板子上。CLI 通过自己已配对的加密会话读回它，
+  所以只有和这块板子配对过的电脑能连接；画面用这次握手得到的密钥做 AES-GCM 加密（`docs/cli-protocol.md`「Android screen」）。
+  不经过任何服务器。
+- **点击**仍然通过板子。大多数手机上板子的触控笔点哪里就落在哪里：不需要校准，也不需要瞄准（`calibrate` 会说明）。
+  旧内核（Android 6，App 的鼠标模式）上，鼠标会像在 iPhone 上一样基于共享的画面校准和瞄准。`io button HOME` 发送 Meta+Enter；
+  返回用 `io keys esc`。
+- **App 优先。** 在 App 里开始任务或录制会结束共享，CLI 会收到
+  `the app said: busy: the Manina app is running a task on the phone`；之后再开始共享即可。
+- `screencapture` 只支持 `--format mjpeg`。`ESP32AGENT_SCREEN=airplay|android` 可以指定画面来源（Android 固件的板子状态里有 `abs`）。
 
 ## 限制
 

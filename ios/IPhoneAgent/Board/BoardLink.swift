@@ -13,12 +13,16 @@ import Foundation
     @Published private(set) var state: CBManagerState = .unknown
     @Published private(set) var found: [Found] = []
     @Published private(set) var scanning = false
+    private(set) var scanStarted = 0.0  // now() when the last scan began (BoardPick.sole waits for others to show)
     @Published private(set) var connected = false  // subscribed and ready for commands
     @Published private(set) var connecting = false
     @Published private(set) var linking = false    // connected over the air, pairing / subscribing
     @Published private(set) var pairedID: UUID?
     @Published private(set) var name = ""
-    @Published private(set) var status: BoardStatus?
+    @Published private(set) var status: BoardStatus? { didSet { if let status { lastStatus = status } } }
+    /// The last status the board sent, kept when `status` is dropped with a wireless board's link: a run that ends
+    /// because the board went away still says which firmware and input link it was on (run_end `fw`, `transport`).
+    private(set) var lastStatus: BoardStatus?
     @Published private(set) var net: NetConfig?
     @Published private(set) var lastError = ""
     @Published private(set) var pairingLost = false  // iOS and the board disagree about their bond: see forgetBoard
@@ -31,6 +35,13 @@ import Foundation
     var onLinkDown: (() -> Void)?
     private var lastNotify = 0.0  // last notification of any kind, to tell a supervision timeout from a peer drop
     private var statusRevision = 0
+    private var revisionAtDisconnect = 0
+    private var wirelessBoardID: UUID?
+    private var currentStatus: BoardStatus? { statusRevision == revisionAtDisconnect ? nil : status }
+    var needsWirelessPointer: Bool {
+        if let currentStatus { return currentStatus.isWirelessHID && (!connected || !currentStatus.inputReady) }
+        return wirelessBoardID != nil && pairedID == wirelessBoardID
+    }
     private var readySince = 0.0
     var log: (String) -> Void = { print($0) }
 
@@ -46,11 +57,15 @@ import Foundation
     private var retryTask: Task<Void, Never>?
     private var failures = 0  // connect/setup failures in a row, for the retry back-off
     private var candidates: [UUID: CBPeripheral] = [:]
+    /// The name each board advertised last. CBPeripheral.name is iOS's cached copy: after a reflash with another
+    /// `--name` the app connected as "ESP32 Agent 6AD5" while the board advertised "Manina02 6AD5" (2026-11-26).
+    private var advertised: [UUID: String] = [:]
     let mock: Bool  // demo data: no Bluetooth, every command answers ok (MockMode)
 
     init(mock: Bool = false) {
         self.mock = mock
         super.init()
+        commands.boardStatus = { [weak self] in self?.currentStatus }
         pairedID = UserDefaults.standard.string(forKey: Self.pairedKey).flatMap(UUID.init)
         commands.transport = self
         if mock { return }
@@ -102,6 +117,7 @@ import Foundation
         found = []
         lastError = ""
         scanning = true
+        scanStarted = now()
         central.scanForPeripherals(withServices: [BoardUUID.service], options: nil)
         log("BLE scanning for board service")
         scanDeadline?.cancel()
@@ -126,6 +142,7 @@ import Foundation
 
     /// Connect to a board and remember it; reading `net` then triggers the iOS pairing prompt.
     func pair(_ id: UUID) {
+        if id != pairedID { status = nil; lastStatus = nil; wirelessBoardID = nil }
         if mock { return mockPair(id) }
         stopScan()
         pairedID = id
@@ -154,6 +171,9 @@ import Foundation
         peripheral = nil
         if let previous { central?.cancelPeripheralConnection(previous) }
         pairedID = nil
+        status = nil
+        lastStatus = nil
+        wirelessBoardID = nil
         signalStrength = nil
         UserDefaults.standard.removeObject(forKey: Self.pairedKey)
         setDisconnected()
@@ -167,7 +187,7 @@ import Foundation
 
     private func discovered(_ p: CBPeripheral, name: String, rssi: Int) {
         candidates[p.identifier] = p
-        if rssi < 0 { signalStrength = rssi }
+        if rssi < 0, p.identifier == pairedID { signalStrength = rssi }  // another board's signal is not ours
         let item = Found(id: p.identifier, name: name, rssi: rssi)
         if let i = found.firstIndex(where: { $0.id == item.id }) { found[i] = item } else { found.append(item) }
         log("BLE found \(name), RSSI \(rssi)")
@@ -230,7 +250,7 @@ import Foundation
             return
         }
         peripheral.delegate = self
-        name = peripheral.name ?? name
+        name = advertised[peripheral.identifier] ?? peripheral.name ?? name
         BoardName.seen(name)
         connecting = true
         log("BLE connecting to \(name)")
@@ -319,14 +339,29 @@ import Foundation
         self.net = net
         pairedID = pairedID ?? UUID()
         found = [Found(id: UUID(), name: "\(AppName.current) 7C3E", rssi: -71)]
+        status = currentStatus
         connected = true
         commands.linkUp()
         onLinkUp?()
     }
 
-    func mockStatus(_ s: BoardStatus) {
-        status = s
-        onStatus?(s)
+    func updateStatus(_ s: BoardStatus) {
+        let merged = (currentStatus?.merged(with: s) ?? s).seen(by: DeviceInfo.model)
+        // Either transport: the pointer the app tracked is gone (Bluetooth dropped, USB unplugged or asleep), so
+        // in-flight moves and the known position no longer hold.
+        if status?.inputReady == true && !merged.inputReady { commands.inputLinkLost() }
+        wirelessBoardID = merged.isWirelessHID ? (peripheral?.identifier ?? pairedID) : nil
+        // The board's own name beats both iOS's cache and an advertisement seen before a restart.
+        if let board = merged.name, !board.isEmpty, board != name {
+            log("board name: \(board) (was \(name.isEmpty ? "–" : name))")
+            name = board
+            BoardName.seen(board)
+            if let id = peripheral?.identifier { advertised[id] = board }
+        }
+        statusRevision += 1
+        status = merged
+        onStatus?(merged)
+        commands.flushUI()  // StopWatchUI: nothing for other boards
     }
 
     private func mockReply(_ line: String) {
@@ -359,11 +394,13 @@ import Foundation
         }
     }
 
-    private func setDisconnected() {
+    func setDisconnected() {
         statusReads?.cancel()
         connectionDeadline?.cancel()
         connecting = false
         net = nil
+        revisionAtDisconnect = statusRevision
+        if status?.isWirelessHID == true { status = nil }
         let was = connected
         connected = false
         linking = false
@@ -403,7 +440,9 @@ extension BoardLink: CBCentralManagerDelegate {
     nonisolated func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral,
                                     advertisementData: [String: Any], rssi: NSNumber) {
         MainActor.assumeIsolated {
-            let name = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? p.name ?? BoardName.current
+            let local = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+            if let local { advertised[p.identifier] = local }
+            let name = local ?? advertised[p.identifier] ?? p.name ?? BoardName.current
             BoardName.seen(name)
             discovered(p, name: name, rssi: rssi.intValue)
         }
@@ -413,7 +452,7 @@ extension BoardLink: CBCentralManagerDelegate {
         MainActor.assumeIsolated {
             guard p === peripheral else { return }
             connecting = false
-            name = p.name ?? name
+            name = advertised[p.identifier] ?? p.name ?? name
             BoardName.seen(name)
             linking = true
             log("board connected, discovering")
@@ -516,6 +555,8 @@ extension BoardLink: CBPeripheralDelegate {
                     if linking && subscribed.isSuperset(of: [BoardUUID.reply, BoardUUID.status, BoardUUID.video]) {
                         connectionDeadline?.cancel()
                         stopScan()
+                        // Keep offline diagnostics until reconnect; a status may already have arrived during pairing.
+                        status = currentStatus
                         connected = true
                         linking = false
                         lastError = ""
@@ -540,12 +581,7 @@ extension BoardLink: CBPeripheralDelegate {
             case BoardUUID.video: onVideo?(v)
             case BoardUUID.reply: commands.handleReply(String(decoding: v, as: UTF8.self))
             case BoardUUID.status:
-                if let s = BoardStatus.decode(v) {
-                    let merged = status?.merged(with: s) ?? s
-                    statusRevision += 1
-                    status = merged
-                    onStatus?(merged)
-                }
+                if let s = BoardStatus.decode(v) { updateStatus(s) }
             default: break
             }
         }
@@ -557,7 +593,9 @@ extension BoardLink: CBPeripheralDelegate {
 /// was seen it is the app's own name, which a board on this build's firmware carries too.
 enum BoardName {
     static let key = "boardFamilyName"
-    nonisolated static var current: String { UserDefaults.standard.string(forKey: key) ?? AppName.current }
+    /// Before any board was seen: the firmware's own default, not the app's name (a store build is "Manina AI",
+    /// its board still "ESP32 Agent").
+    nonisolated static var current: String { UserDefaults.standard.string(forKey: key) ?? "ESP32 Agent" }
 
     /// "ESP32 Agent 7C3E" → "ESP32 Agent"; a name without the suffix is kept whole.
     nonisolated static func family(_ name: String) -> String? {
@@ -570,5 +608,27 @@ enum BoardName {
     nonisolated static func seen(_ name: String) {
         guard let family = family(name), family != UserDefaults.standard.string(forKey: key) else { return }
         UserDefaults.standard.set(family, forKey: key)
+    }
+}
+
+/// Which board to pair when several are nearby. Boards show up one by one as the scan hears them, and one already
+/// connected to this iPhone (as its keyboard, from an earlier pairing) is listed the moment the scan starts: pairing
+/// "the only one found" at once paired whichever came first, not necessarily the one the user meant.
+enum BoardPick {
+    /// Seconds a scan listens before a lone board counts as the only one nearby.
+    static let settle = 4.0
+
+    /// Nearest first (strongest signal); a board whose signal is not known yet (0) last.
+    static func ordered(_ found: [BoardLink.Found]) -> [BoardLink.Found] {
+        found.enumerated().sorted { a, b in
+            let (x, y) = (a.element.rssi < 0 ? a.element.rssi : Int.min, b.element.rssi < 0 ? b.element.rssi : Int.min)
+            return x != y ? x > y : a.offset < b.offset
+        }.map(\.element)
+    }
+
+    /// The board to pair without asking: the only one found once the scan has listened `settle` seconds. nil while
+    /// others may still show up, and when there are several (the user picks one by name).
+    static func sole(_ found: [BoardLink.Found], scanAge: Double) -> BoardLink.Found? {
+        found.count == 1 && scanAge >= settle ? found.first : nil
     }
 }

@@ -49,6 +49,16 @@ import Foundation
             return "llm=\(s(llmMs / 1000)),frame=\(s(frameMs / 1000)),hid=\(s(hidMs / 1000)),"
                 + "settle=\(s(settleMs / 1000)),mode=\(snap ? "snap" : "stream"),gap=\(s(gap))"
         }
+
+        /// Where `llm` and `gap` went, for the gateway to tell the network from the phone (2026-11-25: the app's llm
+        /// was 2-6 s over the gateway's own call and nothing said why): first token as the app saw it, the image and
+        /// the on-device tree made before the request, the change check, the pointer check, all after the gesture.
+        /// Only parts that took time, most telling first; an old gateway drops keys it does not know.
+        var parts: [String] {
+            let all = [("ttft", firstTokenMs), ("after", afterMs), ("verdict", verdictMs), ("land", landingMs),
+                       ("img", imageMs), ("treems", treeMs)]
+            return all.filter { $0.1 >= 50 }.map { "\($0.0)=" + String(format: "%.1f", min($0.1 / 1000, 999.9)) }
+        }
     }
 
     // board, from status
@@ -181,22 +191,78 @@ import Foundation
 final class StepReport: @unchecked Sendable {
     static let shared = StepReport()
     static let header = "X-Handsy-Step"
+    static let maxPairs = 12, maxLength = 160  // gateway validation.step_timing
     private let lock = NSLock()
     private var pending: Metrics.Step?
     private var repliedAt: Double?
+    /// This run's pointer trouble so far: landings found past Pointer.maxMiss, and recalibrations tried. Counts only,
+    /// sent with the timing (`far=`, `recal=`) so a run that tapped wrong for long shows why.
+    private var far = 0, recal = 0, back = 0
+    func farLanding() { lock.withLock { far += 1 } }
+    func recalibrated() { lock.withLock { recal += 1 } }
+    /// A mid-run calibration was undone (its first aimed taps landed far): `back=`.
+    func calibrationUndone() { lock.withLock { back += 1 } }
+    /// The span the pointer moves by (mouse units across the screen), sent with the trouble counts (`spw=`, `sph=`) so
+    /// a run that tapped wrong shows the calibration it used. Counts only, like the rest.
+    private var span: (w: Int, h: Int)?
+    func pointerSpan(w: Int, h: Int) { lock.withLock { span = (w, h) } }
+    /// The run's start, sent once with its first request: seconds from the Run tap (`start`) and of them the app
+    /// opened by name before the first look (`open`). 2026-11-25: the claim-to-first-call wait was 23 s for one run
+    /// in ten and no record said where it went.
+    private var startedAt: Double?, openSeconds: Double?
+    private var phases: [(key: String, seconds: Double)] = []
+    func runStarted(at t: Double) { lock.withLock { (startedAt, openSeconds, phases) = (t, nil, []) } }
+    func opened(seconds: Double) { lock.withLock { openSeconds = seconds } }
+    /// A startup phase's seconds (RunSession.prepareAgent: prep, cal, screen, leave, first, lease, go), sent once
+    /// after start and open on the run's first request. The first of each key counts; an old gateway drops them.
+    func phase(_ key: String, seconds: Double) {
+        lock.withLock { if !phases.contains(where: { $0.key == key }) { phases.append((key, seconds)) } }
+    }
+
+    /// The last model call's network side (NetTimings): its body's upload seconds, and the new connection's DNS + TCP +
+    /// TLS seconds (nil: reused). Sent with the next step as up / conn, after ttft and after.
+    private var upload: Double?, connect: Double?
+    func network(upload: Double, connect: Double?) { lock.withLock { (self.upload, self.connect) = (upload, connect) } }
 
     /// The actor's reply arrived: `gap` counts from here.
     func replied(at t: Double = now()) { lock.withLock { repliedAt = t } }
     /// The step after that reply is over.
     func finished(_ step: Metrics.Step) { lock.withLock { pending = step } }
-    func clear() { lock.withLock { pending = nil; repliedAt = nil } }
+    func clear() { lock.withLock { (pending, repliedAt, far, recal, back, upload, connect) = (nil, nil, 0, 0, 0, nil, nil) } }
 
     /// The header for the next request, once per step.
     func take(at t: Double = now()) -> [String: String] {
         lock.withLock {
             defer { pending = nil }
+            if let startedAt, repliedAt == nil {  // the run's first request
+                self.startedAt = nil
+                let open = openSeconds.map { String(format: ",open=%.1f", Self.clamp($0)) } ?? ""
+                var value = String(format: "start=%.1f", Self.clamp(t - startedAt)) + open
+                for phase in phases {
+                    let part = String(format: ",%@=%.1f", phase.key, Self.clamp(phase.seconds))
+                    if value.split(separator: ",").count < Self.maxPairs && value.count + part.count <= Self.maxLength { value += part }
+                }
+                phases = []
+                return [Self.header: value]
+            }
             guard let pending, let repliedAt else { return [:] }
-            return [Self.header: pending.header(gap: t - repliedAt)]
+            var value = pending.header(gap: t - repliedAt)
+            if far + recal > 0 {  // an old gateway drops unknown keys
+                value += ",far=\(far),recal=\(recal)"
+                if back > 0 { value += ",back=\(back)" }
+                if let span { value += ",spw=\(span.w),sph=\(span.h)" }
+            }
+            var parts = pending.parts
+            let net = [upload.map { "up=" + String(format: "%.1f", Self.clamp($0)) },
+                       connect.map { "conn=" + String(format: "%.1f", Self.clamp($0)) }].compactMap { $0 }
+            parts.insert(contentsOf: net, at: min(2, parts.count))
+            (upload, connect) = (nil, nil)
+            // the gateway reads at most 12 pairs of a value up to 160 characters: the parts fill what is left
+            for part in parts where value.split(separator: ",").count < Self.maxPairs
+                && value.count + part.count + 1 <= Self.maxLength { value += "," + part }
+            return [Self.header: value]
         }
     }
+
+    private static func clamp(_ seconds: Double) -> Double { min(max(seconds, 0), 999.9) }
 }

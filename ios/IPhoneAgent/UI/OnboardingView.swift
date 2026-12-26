@@ -11,15 +11,20 @@ struct OnboardingView: View {
     @ObservedObject var calibrator: AutoCalibrator
     @ObservedObject var pointer: Pointer
     let start: SetupPage
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var page = SetupPage.welcome
     @State private var forward = true
     @State private var accepted = false
     @State private var onWiFi = false  // the user says they joined by hand
     @State private var testing = false
+    @State private var testedTrialRevision: Int?
     @State private var lanChoice = false  // See page: the board joins the home Wi-Fi instead of opening its hotspot
     @State private var lanSSID = ""
     @State private var lanPass = ""
     @State private var lanRemember = true
+    @State private var toBluetooth = false  // Connect page: the board was switched to Bluetooth (BluetoothSteps)
+    @State private var askBoard = false  // first launch: "Do you have an ESP32 board?" on the Welcome page
+    @State private var boardAnswer: BoardQuestion.Answer?
 
     init(app: AppModel, board: BoardLink, feed: VideoFeed, settings: Settings, calibrator: AutoCalibrator,
          pointer: Pointer, start: SetupPage) {
@@ -29,9 +34,36 @@ struct OnboardingView: View {
         _accepted = State(initialValue: settings.acceptedDisclaimer)
         _onWiFi = State(initialValue: app.hotspotSSID != nil)
         _lanChoice = State(initialValue: app.lanMode || !DeviceCaps.hasCellular)
+        _askBoard = State(initialValue: start == .welcome && BoardQuestion.shouldAsk(onboarded: settings.onboarded))
     }
 
     var body: some View {
+        Group {
+            if page == .welcome {
+                WelcomePage(
+                    accepted: accepted,
+                    boardQuestion: askBoard ? BoardQuestionPanel(answer: boardAnswer, answered: answerBoard) : nil,
+                    primaryTitle: primaryTitle, primaryEnabled: primaryEnabled, primary: primary
+                )
+            } else {
+                setup
+            }
+        }
+        .background(Palette.grouped.ignoresSafeArea())
+        .animation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.9), value: page)
+        .onValueChange(of: page, initial: true) { _, now in Analytics.capture("setup_page", ["page": "\(now)"]) }
+        .onValueChange(of: pageDone) { _, done in
+            guard done, page != .welcome, page != .brain else { return }
+            let from = page
+            Task {
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                // choosing Screen Recording on See completes it too: stay, so its sentence can be read
+                if page == from && ((from != .act && from != .connect) || pageDone) && !(from == .see && app.onDeviceCapture) { advance() }
+            }
+        }
+    }
+
+    private var setup: some View {
         VStack(spacing: 0) {
             topBar
             ScrollView {
@@ -46,41 +78,32 @@ struct OnboardingView: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }  // always pinned, whatever the page's height
-        .background(Palette.grouped.ignoresSafeArea())
-        .animation(.spring(response: 0.45, dampingFraction: 0.9), value: page)
-        .onChange(of: page, initial: true) { _, now in Analytics.capture("setup_page", ["page": "\(now)"]) }
-        .onChange(of: pageDone) { _, done in
-            guard done, page != .welcome, page != .brain else { return }
-            let from = page
-            Task {
-                try? await Task.sleep(nanoseconds: 900_000_000)
-                if page == from { advance() }
-            }
-        }
     }
 
     // MARK: - chrome
+
+    private var steps: [SetupPage] {
+        SetupPage.allCases.filter { $0 != .welcome }  // See also holds the Screen Recording choice (SeePage)
+    }
 
     private var single: Bool { settings.onboarded }  // opened from a Home chip: just this page
 
     private var topBar: some View {
         HStack {
-            if page != .welcome && !single {
+            if !single {
                 HStack(spacing: 6) {
-                    ForEach(SetupPage.allCases.dropFirst()) { p in
-                        Capsule().fill(p.rawValue <= page.rawValue ? Color.accentColor : Color(uiColor: .tertiarySystemFill))
+                    ForEach(steps) { p in
+                        Capsule().fill(p.rawValue <= page.rawValue ? Palette.ink : Color(uiColor: .tertiarySystemFill))
                             .frame(width: p == page ? 22 : 8, height: 8)
                     }
                 }
                 .accessibilityElement()
-                .accessibilityLabel(Text("Step \(page.rawValue) of 4"))
+                .accessibilityLabel(Text("Step \((steps.firstIndex(of: page) ?? 0) + 1) of \(steps.count)"))
             }
             Spacer()
-            if single || page != .welcome {
-                Button(single ? "Done" : "Later") { later() }.fontWeight(single ? .semibold : .regular)
-            }
+            Button(single ? "Done" : "Later") { later() }.fontWeight(single ? .semibold : .regular)
         }
-        .frame(height: 44)
+        .frame(minHeight: 44)
         .padding(.horizontal, Space.xl)
     }
 
@@ -88,11 +111,11 @@ struct OnboardingView: View {
         BottomBar {
             Button { primary() } label: {
                 HStack(spacing: Space.s) {
-                    if waiting { ProgressView().tint(primaryEnabled ? .white : .secondary) }
+                    if waiting { ProgressView().tint(primaryEnabled ? Palette.background : .secondary) }
                     Text(primaryTitle)
                 }
             }
-            .buttonStyle(BigButton())
+            .buttonStyle(BigButton(tint: Palette.ink, ink: Palette.background))
             .disabled(!primaryEnabled)
         }
     }
@@ -100,7 +123,15 @@ struct OnboardingView: View {
     private func advance() {
         forward = true
         if single || page == .brain { return finish() }
-        if let next = SetupPage(rawValue: page.rawValue + 1) { page = next }
+        if let next = steps.first(where: { $0.rawValue > page.rawValue }) {
+            // The launch status check may still be pending. Only default a blank setup.
+            if next == .brain, !MockMode.on, FirstConsent.freeLineDefault(settings),
+               settings.provider == .others, settings.baseURL.isEmpty, settings.currentModel == nil,
+               settings.apiKey.isEmpty {
+                settings.selectProvider(.handsyTrial)
+            }
+            page = next
+        }
         Haptics.tick()
     }
 
@@ -119,15 +150,25 @@ struct OnboardingView: View {
 
     // MARK: - per page state
 
+    /// Yes goes on as before (once the risks were accepted); Not yet opened the where-to-buy page and stays here.
+    private func answerBoard(_ answer: BoardQuestion.Answer) {
+        BoardQuestion.record(answer)
+        boardAnswer = answer
+        Haptics.tick()
+        if answer == .yes && accepted { advance() }
+    }
+
     private var streaming: Bool { board.connected && board.status?.ap == "streaming" }
 
     /// The page's goal is reached (drives auto-advance).
-    private var pageDone: Bool {
+    var pageDone: Bool {
         switch page {
         case .welcome: return false
-        case .connect: return board.connected
-        case .see: return streaming
-        case .act: return calibrator.hasValidCalibration && !calibrator.busy
+        case .connect:  // a Lightning iPhone stays to read the Bluetooth advice or steps; Continue moves on
+            return board.connected && !toBluetooth
+                && DeviceCaps.bluetoothAdvice(lightning: DeviceCaps.hasLightning, status: board.status) == .none
+        case .see: return streaming || app.onDeviceCapture
+        case .act: return calibrator.pointerReady && !calibrator.busy && !board.needsWirelessPointer
         case .brain: return app.modelOK == true
         }
     }
@@ -136,7 +177,7 @@ struct OnboardingView: View {
     private var waiting: Bool {
         switch page {
         case .connect: return !board.connected && (board.scanning || board.connecting || board.linking)
-        case .see: return !streaming && (onHotspot || app.join.busy || app.lanJoin.busy)
+        case .see: return !streaming && !app.onDeviceCapture && (onHotspot || app.join.busy || app.lanJoin.busy)
         case .act: return calibrator.busy
         case .brain: return testing
         default: return false
@@ -144,17 +185,22 @@ struct OnboardingView: View {
     }
 
     /// The mouse and mirroring are up: calibration can run.
-    private var actReady: Bool { MockMode.on || (calibrator.boardReady && calibrator.mirroring) }
+    private var actReady: Bool { MockMode.on || (calibrator.boardReady && (app.onDeviceCapture || calibrator.mirroring)) }
 
     /// On the network of the chosen mode (a board still in the other mode switches first).
     private var onHotspot: Bool { lanChoice == app.lanMode && app.onBoardHotspot(manual: onWiFi) }
+
+    // A background availability refresh is not the user's connection test.
+    private var needsTrialTest: Bool {
+        !single && settings.provider == .handsyTrial && testedTrialRevision != settings.configurationRevision
+    }
 
     private var primaryTitle: LocalizedStringKey {
         switch page {
         case .welcome: return accepted ? "Get Started" : "Accept and Get Started"
         case .connect: return board.connected ? "Continue" : waiting ? "Looking for the board…" : "Scan Again"
         case .see:
-            if streaming { return "Continue" }
+            if streaming || app.onDeviceCapture { return "Continue" }
             if onHotspot { return "Waiting for mirroring…" }
             if lanChoice || app.lanJoin.busy { return app.lanJoin.buttonTitle }  // or switching back to the hotspot
             switch app.join {
@@ -164,21 +210,26 @@ struct OnboardingView: View {
             default: return "Join the Board's Wi-Fi"
             }
         case .act:
-            if calibrator.hasValidCalibration { return "Continue" }
+            if board.needsWirelessPointer {
+                return board.connected ? "Pair the Bluetooth pointer" : "Waiting for the mouse…"
+            }
+            if calibrator.pointerReady { return "Continue" }
+            if app.pointer.absolute { return "Do You See the Pointer?" }  // answered on the page: nothing to calibrate
             if calibrator.busy { return "Calibrating…" }
-            return actReady ? "Calibrate" : "Waiting for the mouse…"
+            if actReady { return "Calibrate" }
+            return MockMode.on || calibrator.boardReady ? "Waiting for mirroring…" : "Waiting for the mouse…"
         case .brain:
-            if app.modelOK == true { return "Start Using \(AppName.current)" }
+            if !needsTrialTest && app.modelOK == true { return "Start Using \(AppName.current)" }
             return testing ? "Testing…" : "Test Connection"
         }
     }
 
-    private var primaryEnabled: Bool {
+    var primaryEnabled: Bool {
         switch page {
-        case .welcome: return true
+        case .welcome: return !askBoard || boardAnswer != nil
         case .connect: return board.connected || (board.state == .poweredOn && !waiting)
-        case .see: return streaming || (!onHotspot && (lanChoice ? !app.lanJoin.busy && !lanSSID.isEmpty : !app.join.busy && !app.lanJoin.busy))
-        case .act: return !calibrator.busy && (calibrator.hasValidCalibration || actReady)
+        case .see: return streaming || app.onDeviceCapture || (!onHotspot && (lanChoice ? !app.lanJoin.busy && !lanSSID.isEmpty : !app.join.busy && !app.lanJoin.busy))
+        case .act: return calibrator.pointerReady ? pageDone : !app.pointer.absolute && !calibrator.busy && actReady
         case .brain: return !testing && (app.modelOK == true || app.modelReady)
         }
     }
@@ -187,7 +238,7 @@ struct OnboardingView: View {
         switch page {
         case .connect where !board.connected:
             board.retryDiscovery()
-        case .see where !streaming:
+        case .see where !streaming && !app.onDeviceCapture:
             if lanChoice {
                 app.startLanJoin(ssid: lanSSID, pass: lanPass, remember: lanRemember)
             } else if app.lanMode {
@@ -195,12 +246,14 @@ struct OnboardingView: View {
             } else {
                 app.startJoin()
             }
-        case .act where !calibrator.hasValidCalibration:
+        case .act where !calibrator.pointerReady && !app.pointer.absolute:
             calibrator.calibrate(why: String(localized: "first setup"))
-        case .brain where app.modelOK != true:
+        case .brain where needsTrialTest || app.modelOK != true:
+            let revision = settings.configurationRevision
             testing = true
             Task {
                 await app.pingLLM()
+                if settings.provider == .handsyTrial { testedTrialRevision = revision }
                 testing = false
                 if app.modelOK == true { Haptics.success() }
             }
@@ -217,12 +270,12 @@ struct OnboardingView: View {
 
     @ViewBuilder private var pageContent: some View {
         switch page {
-        case .welcome: WelcomePage(accepted: accepted)
-        case .connect: ConnectPage(board: board)
+        case .welcome: EmptyView() // The interactive tour owns its own chrome.
+        case .connect: ConnectPage(board: board, toBluetooth: $toBluetooth)
         case .see: SeePage(app: app, board: board, onWiFi: $onWiFi, lanChoice: $lanChoice,
                            lanSSID: $lanSSID, lanPass: $lanPass, lanRemember: $lanRemember)
         case .act: ActPage(app: app, board: board, calibrator: calibrator, pointer: pointer)
-        case .brain: BrainPage(app: app, settings: settings)
+        case .brain: BrainPage(app: app, settings: settings, needsTrialTest: needsTrialTest)
         }
     }
 }
@@ -275,7 +328,7 @@ struct CheckRow: View {
                     Image(systemName: done ? "checkmark.circle.fill" : active ? "circle.dotted" : "circle")
                         .font(.title3)
                         .foregroundStyle(done ? Palette.ok : active ? Color.accentColor : Color(uiColor: .tertiaryLabel))
-                        .symbolEffect(.pulse, options: .repeating, isActive: active && !done)
+                        .pulsing(active && !done)
                 }
             }
             .frame(width: 24, height: 22)

@@ -18,7 +18,7 @@ At deployment, use `esp32agent ocr install` to provision the pinned [RapidOCR ru
 
 ## Calibrate the pointer
 
-On first use or when moving the board to another iPhone, open a still portrait screen, keep mirroring active with the AssistiveTouch pointer visible, and run `esp32agent calibrate`. The computer stores one mapping per board ID. Recalibrate after a phone swap even when both screenshots have identical dimensions.
+On first use or when moving the board to another iPhone, open a still portrait screen, keep mirroring active with the AssistiveTouch pointer visible, and run `esp32agent calibrate`. The computer stores a mapping per board and reported phone model, falling back to the board ID when the model is unknown. Recalibrate after a phone swap even when both screenshots have identical dimensions.
 
 The CLI uses the left and top edges as references and compares one move with five moves over the same distance on each axis. The `data.strokes.x.offset_px` and `data.strokes.y.offset_px` fields report the extra travel per additional move. The CLI applies the correction internally. Pass the current OCR item's `tap.x,tap.y` directly.
 
@@ -33,6 +33,9 @@ For a single known, unique string use `esp32agent io tap-text "Continue" --locat
   Many search boxes accept the plain pinyin as well.
 - The board is a hardware keyboard, so iOS may hide the on-screen keyboard; the text field still takes the keys.
 - Tap the text field first so it has focus; `io keys cmd+a` then `io keys backspace` clears it.
+- Bluetooth mode: whether iOS takes modifier combos (`cmd+a`, `ctrl+space`, ...) from the board is being verified.
+  Screenshot after one; if nothing changed, select the text with a long press (Select All) or a double tap on a
+  word, then `io keys backspace`.
 
 ## Save what worked
 After a task succeeded, save it so the next run is faster:

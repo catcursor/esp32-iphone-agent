@@ -90,8 +90,9 @@ struct Replay {
         return ["action": .str("ai"), "goal": .str("Type what the task says now in place of \"\(slot)\"")]
     }
 
-    /// Steps the script runs itself besides moves: an AI sub-goal, notebook actions, a step for the user.
-    static let scriptKinds: Set<String> = ["ai", "read", "progress", "write", "manual"]
+    /// Steps the script runs itself besides moves: an AI sub-goal, notebook actions, a step for the user, the typing
+    /// test's verdict (without it there the test went to the model after its typing).
+    static let scriptKinds: Set<String> = ["ai", "read", "progress", "write", "manual", "expecttext"]
 
     /// A script (any of those steps, or an `until`) runs to its end and repairs a missed move with the model;
     /// a plain recording hands the rest of the task to the model at the first miss, as before.
@@ -160,8 +161,14 @@ struct Replay {
             if let seen { return "Tap \"\(seen)\"" }
             return "Tap an icon or picture (no text names it)"
         case "swipe":
+            // the finger's direction, said as such: "Swipe down" alone can be read as "scroll down" and done with the
+            // finger going up (2026-12-06, harness replay on the test phone)
             let (dx, dy) = (n("x2") - n("x1"), n("y2") - n("y1"))
-            return "Swipe " + (abs(dy) >= abs(dx) ? (dy < 0 ? "up" : "down") : (dx < 0 ? "left" : "right"))
+            guard abs(dy) >= abs(dx) else {
+                return dx < 0 ? "Swipe left (the finger moves left)" : "Swipe right (the finger moves right)"
+            }
+            return dy < 0 ? "Swipe up (the finger moves up: the content moves up, showing what is below)"
+                          : "Swipe down (the finger moves down: the content moves down, showing what is above)"
         case "path": return "Draw the recorded path"
         case "circle": return "Draw a circle"
         case "type": return "Type \"\(action["text"]?.str ?? "")\""

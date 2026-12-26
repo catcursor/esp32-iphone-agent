@@ -122,7 +122,11 @@ func TestMCPRequiredIsArray(t *testing.T) {
 func TestSimPairScreenshotTapText(t *testing.T) {
 	sim, _ := filepath.Abs("../../../hardware/tests/sim/cli_sim")
 	if _, err := os.Stat(sim); err != nil {
-		t.Skip("simulated board not built (make -C hardware/tests/sim)")
+		t.Skip("simulated board not built (make -C hardware/tests/sim cli_sim screen.h264)")
+	}
+	// Without its screen the simulated board exits at once, and pair read "session lost" (2026-11-28)
+	if _, err := os.Stat(filepath.Join(filepath.Dir(sim), "screen.h264")); err != nil {
+		t.Skip("simulated board's screen not made (make -C hardware/tests/sim screen.h264)")
 	}
 	if _, err := video.FFmpeg(); err != nil {
 		t.Skip(err)
@@ -224,7 +228,7 @@ func TestSimPairScreenshotTapText(t *testing.T) {
 	if strings.Contains(string(logged), " click\n") {
 		t.Fatal("board received a click despite failed pointer verification")
 	}
-	for _, want := range []string{" stream on\n", " move -5000 0 40\n", " move 0 -5000 40\n", " type natie\n", " key space\n", " type ok\n"} {
+	for _, want := range []string{" stream on at 0\n", " move -5000 0 40\n", " move 0 -5000 40\n", " type natie\n", " key space\n", " type ok\n"} {
 		if !strings.Contains(string(logged), want) {
 			t.Errorf("the board never got %q:\n%s", strings.TrimSpace(want), logged)
 		}

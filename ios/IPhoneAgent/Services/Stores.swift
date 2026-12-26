@@ -18,13 +18,25 @@ struct SavedTask: Codable, Identifiable, Equatable, Hashable {
     var until: String?      // a script repeats its steps until this is true on screen (ScriptRunner)
     var maxLoops: Int?       // at most this many rounds of an `until` script (default 5)
     var kind: String?        // "call": always a phone call; "task": never; nil: by its words (Calls.dials)
+    var planReuse: Bool?     // Reuse Plan (PlanCache): false = never started from a saved plan, none saved; nil = on
+    var typedBlanks: Bool?   // its words were typed or edited since any [words] is a blank (2026-12-07); nil = older
 
     var symbol: String { icon ?? (isCall ? "phone.fill" : "bolt.fill") }  // a call shows as one
     /// Runs as a phone call (Calls.script): the Phone call switch, or else the words ("Call …", "打电话给…").
     var isCall: Bool { Calls.isCall(prompt, kind: kind) }
-    /// A template's blanks ("[who]") are still in it: edit them before it can run.
-    var unfilled: Bool { IntentStore.unfilled(prompt) }
+    /// Any [words] is a blank only in an instruction typed or edited since that rule (2026-12-07) and with no recorded
+    /// or learned steps. An older intent, or one from a demonstration or a saved run, keeps its brackets as text: it
+    /// keeps replaying its steps and plan as before ("打开【微信】" did not turn into a question at every run).
+    /// The six template blanks ([who], [联系人], …) count everywhere, as they always did.
+    var anyBlanks: Bool { typedBlanks == true && !hasSteps }
+    /// Recorded or learned steps (a demonstration, a saved run): its words describe what was done.
+    var hasSteps: Bool { !(steps ?? []).isEmpty || refRecording != nil || refRun != nil || learnedFrom != nil }
+    /// Its blanks, each once, in the order they first appear: asked for at each run.
+    var blanks: [String] { IntentStore.blanks(in: prompt, any: anyBlanks) }
+    /// A template's blanks ("[who]") are still in it: they are filled for each run.
+    var unfilled: Bool { !blanks.isEmpty }
     var checklist: [String] { hints ?? [] }
+    var reusesPlan: Bool { planReuse ?? true }
     var runs: [RunStat] { history ?? [] }
     var successRate: Double? { runs.isEmpty ? nil : Double(runs.filter(\.ok).count) / Double(runs.count) }
     var averageSeconds: Double? { runs.isEmpty ? nil : runs.map(\.seconds).reduce(0, +) / Double(runs.count) }
@@ -79,8 +91,32 @@ struct RunStat: Codable, Equatable, Hashable {
                   prompt: String(localized: "Call [who] and talk about [topic]"), icon: "phone.fill", color: "blue",
                   kind: "call")
     }
-    nonisolated static let blanks = ["[who]", "[message]", "[topic]", "[联系人]", "[内容]", "[话题]"]
-    nonisolated static func unfilled(_ prompt: String) -> Bool { blanks.contains { prompt.contains($0) } }
+    /// Any [words] in an instruction is a blank, asked for at each run (2026-12-07; before, only these six:
+    /// [who] [message] [topic] [联系人] [内容] [话题]). A Chinese keyboard types 【】 for [ ], and ［］ is the
+    /// full-width pair: both count. Up to 20 characters, on one line, not only spaces; a literal "[ ]" stays text.
+    nonisolated static let blankPattern = try! NSRegularExpression(
+        pattern: #"\[[^\[\]\n]{1,20}\]|【[^【】\n]{1,20}】|［[^［］\n]{1,20}］"#)
+    /// The six blanks templates always had; with `any` false (SavedTask.anyBlanks) only these count.
+    nonisolated static let templateBlanks: Set<String> = ["[who]", "[message]", "[topic]", "[联系人]", "[内容]", "[话题]"]
+    nonisolated static func blankRanges(in text: String, any: Bool = true) -> [Range<String.Index>] {
+        blankPattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+            Range(match.range, in: text).flatMap { range in
+                let blank = String(text[range])
+                guard !blankName(blank).isEmpty, any || templateBlanks.contains(blank) else { return nil }
+                return range
+            }
+        }
+    }
+    /// The blanks, each once, in the order they first appear.
+    nonisolated static func blanks(in text: String, any: Bool = true) -> [String] {
+        var seen = Set<String>()
+        return blankRanges(in: text, any: any).map { String(text[$0]) }.filter { seen.insert($0).inserted }
+    }
+    /// "[时间]" → "时间": what the run asks for.
+    nonisolated static func blankName(_ blank: String) -> String {
+        String(blank.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+    }
+    nonisolated static func unfilled(_ prompt: String, any: Bool = true) -> Bool { !blankRanges(in: prompt, any: any).isEmpty }
 
     /// For list subtitles: phone-number-like runs (7+ digits, spaces, dashes, a leading +) keep their first 3 and last 2
     /// digits (2026-11-13: Home's intent list showed whole numbers in every screen recording). The intent and its runs
@@ -115,7 +151,15 @@ struct RunStat: Codable, Equatable, Hashable {
 
     func add(name: String, prompt: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        items.insert(SavedTask(name: trimmed.isEmpty ? String(prompt.prefix(30)) : trimmed, prompt: prompt), at: 0)
+        var item = SavedTask(name: trimmed.isEmpty ? String(prompt.prefix(30)) : trimmed, prompt: prompt)
+        item.typedBlanks = true
+        items.insert(item, at: 0)
+        save()
+    }
+
+    /// Home's list, dragged into the user's own order (2026-12-07); the widget, island and quick sheet follow it.
+    func move(from offsets: IndexSet, to offset: Int) {
+        items.move(fromOffsets: offsets, toOffset: offset)
         save()
     }
 
@@ -147,6 +191,13 @@ struct RunStat: Codable, Equatable, Hashable {
     func record(_ id: UUID, _ stat: RunStat) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         items[i].history = Array((items[i].runs + [stat]).suffix(50))
+        save()
+    }
+
+    /// A deleted run leaves its intents' history (and their success rate and average time) too.
+    func forget(run: String) {
+        guard items.contains(where: { $0.runs.contains { $0.run == run } }) else { return }
+        for i in items.indices { items[i].history = items[i].history?.filter { $0.run != run } }
         save()
     }
 
@@ -234,6 +285,8 @@ struct Run: Identifiable, Equatable {
     struct Stamp: Equatable { let size: Int, date: Date }
 
     func reload(limit: Int = 30) {
+        // `older` and `outputs` are kept: a finished run's folder does not change, and reload runs after every recorded
+        // step; clearing them made each chat card read its run from disk again every step.
         var kept: [URL: (stamp: Stamp, run: Run?)] = [:]
         runs = traces.runs().prefix(limit).compactMap { folder in
             let stamp = Self.stamp(folder)
@@ -299,12 +352,37 @@ struct Run: Identifiable, Equatable {
                    steps: steps, modelCalls: calls, tokens: tokens, intentID: intent)
     }
 
+    /// A run by id: one of the loaded ones, else read from its folder. Older runs are read once and kept until the
+    /// next reload: a chat's cards ask on every redraw, and reading each from disk held the main thread ~0.5 s
+    /// every second in a chat with many runs (2026-12-07).
     func run(_ id: String) -> Run? {
-        runs.first { $0.id == id } ?? Self.load(traces.root.appendingPathComponent(id))
+        if let run = runs.first(where: { $0.id == id }) { return run }
+        if let known = older[id] { return known }
+        let run = Self.load(traces.root.appendingPathComponent(id))
+        older[id] = .some(run)
+        return run
     }
+    private var older: [String: Run?] = [:]
+
+    /// What a chat card lists under a run (RunOutputs.items, plus the notes folder when nothing names it), found once:
+    /// it checks each file on disk, and the chat redraws its cards about once a second.
+    func outputs(_ turn: ChatTurn) -> [String] {
+        let key = turn.run + "|" + (turn.folder ?? "")
+        if let known = outputs[key] { return known }
+        var files = run(turn.run).map { RunOutputs.items($0) } ?? []
+        if let folder = turn.folder, !files.contains(folder),
+           FileManager.default.fileExists(atPath: MemoryFiles.root.appendingPathComponent(folder).path) { files.append(folder) }
+        outputs[key] = files
+        return files
+    }
+    private var outputs: [String: [String]] = [:]
+    /// Files changed (written, renamed or deleted in Files): the cards look again.
+    func forgetOutputs() { outputs = [:] }
 
     func delete(_ run: Run) throws {
         try FileManager.default.removeItem(at: run.folder)
+        older[run.id] = nil
+        forgetOutputs()
         runs.removeAll { $0.id == run.id }
     }
 }

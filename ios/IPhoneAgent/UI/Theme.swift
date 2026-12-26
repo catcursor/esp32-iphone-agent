@@ -41,16 +41,36 @@ struct Shake: GeometryEffect {
     }
 }
 
-/// The line over Home from `AppModel.toast`; it goes away by itself.
+/// The note over Home from `AppModel.toast`; it goes away by itself. The first sentence (the cause) in bold, the rest
+/// (what to do) smaller under it: a long sentence in one capsule was dense and ugly (Henry 2026-11-29).
 struct ToastView: View {
     let text: String
+
+    private var parts: (cause: String, rest: String?) {
+        guard let cut = text.firstIndex(where: { ".。:：".contains($0) }), text.index(after: cut) < text.endIndex else {
+            return (text, nil)
+        }
+        let rest = text[text.index(after: cut)...].trimmingCharacters(in: .whitespaces)
+        return (String(text[...cut]), rest.isEmpty ? nil : rest)
+    }
+
     var body: some View {
-        Label(text, systemImage: "exclamationmark.circle")
-            .font(.footnote.weight(.medium))
-            .padding(.horizontal, Space.m).padding(.vertical, Space.s)
-            .background(.regularMaterial, in: Capsule())
-            .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
-            .padding(.horizontal, Space.m)
+        HStack(alignment: .top, spacing: Space.m) {
+            Image(systemName: "exclamationmark.circle.fill").font(.title3).foregroundStyle(Palette.warning)
+            VStack(alignment: .leading, spacing: Space.xs) {
+                Text(verbatim: parts.cause).font(.subheadline.weight(.semibold))
+                if let rest = parts.rest {
+                    Text(verbatim: rest).font(.footnote).foregroundStyle(.secondary).lineLimit(4)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(Space.l)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Palette.warning.opacity(0.35)))
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
+        .padding(.horizontal, Space.l)
     }
 }
 
@@ -123,7 +143,42 @@ struct ValueRow: View {
     let value: String
 
     var body: some View {
-        LabeledContent(title) { Text(verbatim: value).monospacedDigit().foregroundStyle(.secondary) }
+        Labeled(title) { Text(verbatim: value).monospacedDigit().foregroundStyle(.secondary) }
+    }
+}
+
+/// LabeledContent, but a plain HStack on iOS 16: there LabeledContent in a List crashed while its row updated
+/// (StackLayout under LeadingTrailingLabeledContentStyle, 1.0.13 Organizer C10, iPhone X iOS 16.7).
+struct Labeled<Label: View, Content: View>: View {
+    @ViewBuilder var content: Content
+    @ViewBuilder var label: Label
+
+    var body: some View {
+        if #available(iOS 17, *) {
+            LabeledContent { content } label: { label }
+        } else {
+            HStack(spacing: Space.s) {
+                label
+                Spacer(minLength: Space.s)
+                content.foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+            }
+        }
+    }
+}
+
+extension Labeled where Label == Text {
+    init(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) {
+        self.init(content: content, label: { Text(title) })
+    }
+
+    init<S: StringProtocol>(verbatim title: S, @ViewBuilder content: () -> Content) {
+        self.init(content: content, label: { Text(verbatim: String(title)) })
+    }
+}
+
+extension Labeled where Label == Text, Content == Text {
+    init<S: StringProtocol>(_ title: LocalizedStringKey, value: S) {
+        self.init(content: { Text(verbatim: String(value)) }, label: { Text(title) })
     }
 }
 
@@ -178,5 +233,66 @@ extension Double {
         f.allowedUnits = self >= 60 ? [.minute, .second] : [.second]
         f.unitsStyle = .abbreviated
         return f.string(from: self) ?? "–"
+    }
+}
+
+/// A List section whose header and footer are rows on iOS 16. There SwiftUI crashed sizing a section header while
+/// Home's list changed (C9, 1.0.12 on an iPhone 8: ViewGraph.layoutComputer under ListHeaderFooterCellSupport,
+/// during a batch update as the help/recovery/run sections came and went). iOS 17 and later keep real headers.
+struct HeaderSection<Content: View, Header: View, Footer: View>: View {
+    @ViewBuilder var content: Content
+    @ViewBuilder var header: Header
+    @ViewBuilder var footer: Footer
+
+    var body: some View {
+        if #available(iOS 17, *) {
+            Section { content } header: { header } footer: { footer }
+        } else {
+            Section {
+                header.font(.footnote).foregroundStyle(.secondary).textCase(.uppercase)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: Space.s, leading: Space.l, bottom: 0, trailing: Space.l))
+                content
+                footer.font(.footnote).foregroundStyle(.secondary)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 0, leading: Space.l, bottom: Space.s, trailing: Space.l))
+            }
+        }
+    }
+}
+
+extension HeaderSection where Footer == EmptyView {
+    init(@ViewBuilder content: () -> Content, @ViewBuilder header: () -> Header) {
+        self.init(content: content, header: header, footer: { EmptyView() })
+    }
+}
+
+extension HeaderSection where Header == EmptyView {
+    init(@ViewBuilder content: () -> Content, @ViewBuilder footer: () -> Footer) {
+        self.init(content: content, header: { EmptyView() }, footer: footer)
+    }
+}
+
+extension HeaderSection where Header == EmptyView, Footer == EmptyView {
+    init(@ViewBuilder content: () -> Content) {
+        self.init(content: content, header: { EmptyView() }, footer: { EmptyView() })
+    }
+}
+
+extension HeaderSection where Header == Text, Footer == EmptyView {
+    init(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) {
+        self.init(content: content, header: { Text(title) })
+    }
+}
+
+/// The small tag over the choice we would pick (Screen Recording on iOS 27: no Wi-Fi, no Screen Mirroring).
+struct RecommendedTag: View {
+    var body: some View {
+        Label("Recommended", systemImage: "star.fill")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(Color.accentColor)
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(Color.accentColor.opacity(0.14), in: Capsule())
+            .accessibilityIdentifier("capture-recommended")
     }
 }

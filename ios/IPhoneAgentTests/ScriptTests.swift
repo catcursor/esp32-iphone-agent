@@ -41,6 +41,7 @@ import XCTest
     /// over the whole task instead).
     func testAMissedMoveIsRepairedAndTheScriptGoesOn() async {
         let screen = FakeScreen(); screen.frame = ReplayTests.screen(CGRect(x: 0.3, y: 0.3, width: 0.5, height: 0.5))
+        screen.freshFrames = [ReplayTests.screen(CGRect(x: 0.3, y: 0.3, width: 0.5, height: 0.5))]  // newer, unchanged
         let phone = ScriptedPhone { _ in }
         let model = FakeModel { n in
             switch n {
@@ -65,6 +66,46 @@ import XCTest
         XCTAssertEqual(agent.replay.missed, [0])
         XCTAssertEqual(agent.notebook.items, ["X"])
         XCTAssertEqual(agent.steps.last?["answer"], .str("finished"))
+    }
+
+    /// Issue #215: the repair went on and did the next recorded taps too; it says "through step 3" and the script
+    /// resumes after them instead of looking for each one (~3.3 s of reads) and asking the model to skip it.
+    func testARepairThatDidLaterStepsSkipsThem() async {
+        let screen = FakeScreen(); screen.frame = ReplayTests.screen(CGRect(x: 0.3, y: 0.3, width: 0.5, height: 0.5))
+        let phone = ScriptedPhone { _ in }
+        let model = FakeModel { n in
+            switch n {
+            case 1: return "THINK: signed up through the whole flow\nDO: done signed up through step 3"
+            case 2: return "X"
+            case 3: return "1. Check"
+            default: return "THINK: all good\nDO: done finished"
+            }
+        }
+        let agent = AgentLoop(phone: phone, screen: screen, actor: model, planner: model, trace: nil)
+        let reference = ReplayTests.screen(CGRect(x: 0.1, y: 0.2, width: 0.4, height: 0.2))
+        agent.replay = Replay(steps: [step(["action": .str("tap"), "x": .int(500), "y": .int(300), "label": .str("免费抽")], frame: reference),
+                                      step(["action": .str("tap"), "x": .int(500), "y": .int(800), "label": .str("我要报名")], frame: reference),
+                                      step(["action": .str("tap"), "x": .int(500), "y": .int(900), "label": .str("确认报名")], frame: reference),
+                                      step(["action": .str("read"), "what": .str("the result")])])
+        await agent.run()
+        XCTAssertTrue(model.prompts[0].contains("2) Tap \"我要报名\"; 3) Tap \"确认报名\""), model.prompts[0])
+        XCTAssertEqual(phone.taps, 0)
+        XCTAssertEqual(agent.steps.first { $0["action"] == .str("skipped") }?["reason"],
+                       .str("recorded steps 2-3 done while repairing step 1"))
+        XCTAssertEqual(agent.replay.missed, [0], "steps 2 and 3 were never looked for")
+        XCTAssertEqual(agent.notebook.items, ["X"])
+    }
+
+    func testDoneThroughStaysWithinTheListedSteps() {
+        XCTAssertEqual(AgentLoop.doneThrough("ok, through step 4", after: 2, last: 5), 4)
+        XCTAssertEqual(AgentLoop.doneThrough("Through Step 3.", after: 2, last: 5), 3)
+        XCTAssertNil(AgentLoop.doneThrough("done", after: 2, last: 5))
+        XCTAssertNil(AgentLoop.doneThrough("through step 2", after: 2, last: 5), "not past the repaired step")
+        XCTAssertNil(AgentLoop.doneThrough("through step 9", after: 2, last: 5), "only steps it was shown")
+        let moves = [step(["action": .str("tap"), "label": .str("Open")]), step(["action": .str("tap"), "label": .str("Join")]),
+                     step(["action": .str("ai"), "goal": .str("x")]), step(["action": .str("tap"), "label": .str("Done")])]
+        XCTAssertEqual(AgentLoop.laterMoves(moves, after: 0), ["Tap \"Join\""], "stops at a step that is not a move")
+        XCTAssertFalse(AgentLoop.repairGoal(["action": .str("tap")], 1, seen: "A").contains("through step"))
     }
 
     /// A manual step waits for the user; after they hand back, the script goes on.
@@ -100,7 +141,10 @@ import XCTest
         XCTAssertEqual(Replay.words(named), "Tap \"文件传输助手\"")
         XCTAssertEqual(Replay.words(unnamed, seen: "Photo & Video"), "Tap \"Photo & Video\"")
         XCTAssertFalse(Replay.words(unnamed).contains { $0.isNumber })
-        XCTAssertEqual(Replay.words(["action": .str("swipe"), "x1": .int(500), "y1": .int(800), "x2": .int(500), "y2": .int(200)]), "Swipe up")
+        XCTAssertEqual(Replay.words(["action": .str("swipe"), "x1": .int(500), "y1": .int(800), "x2": .int(500), "y2": .int(200)]),
+                       "Swipe up (the finger moves up: the content moves up, showing what is below)")
+        XCTAssertTrue(Replay.words(["action": .str("swipe"), "x1": .int(500), "y1": .int(300), "x2": .int(500), "y2": .int(700)])
+            .hasPrefix("Swipe down (the finger moves down"))
         let goal = AgentLoop.repairGoal(unnamed, 4, seen: "Photo & Video")
         XCTAssertTrue(goal.hasPrefix("Recorded step 4 was: Tap \"Photo & Video\"."))
         XCTAssertFalse(goal.contains("613") || goal.contains("{"))

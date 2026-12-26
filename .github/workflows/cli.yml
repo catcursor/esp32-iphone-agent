@@ -73,7 +73,6 @@ jobs:
           host="$(go env GOHOSTOS)/$(go env GOHOSTARCH)"
           if [[ "$GOOS" == darwin ]]; then
             export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
-            export MACOSX_DEPLOYMENT_TARGET=15.0
             export CC="clang -arch $GOARCH" CXX="clang++ -arch $GOARCH"
           else
             test "$host" = "$GOOS/$GOARCH"
@@ -86,9 +85,18 @@ jobs:
           exe=esp32agent
           if [[ "$GOOS" == windows ]]; then exe=esp32agent.exe; fi
           mkdir -p dist/pkg
+          # pin the oldest macOS the binary runs on: unpinned it took the runner's (26.0) and quit at launch on
+          # macOS 12-15 with "Symbol not found: _SecTrustCopyCertificateChain" (issue #224). 12 = Go 1.26's minimum.
+          if [ "$GOOS" = darwin ]; then
+            export MACOSX_DEPLOYMENT_TARGET=12.0
+            export CGO_CFLAGS="-O2 -g -mmacosx-version-min=12.0" CGO_LDFLAGS="-mmacosx-version-min=12.0"
+          fi
           binary="dist/pkg/$exe"
           go build -trimpath -ldflags "-s -w -X github.com/onehumanbeing/esp32-iphone-agent/cli/internal/app.Version=$version" -o "$binary" ./cmd/esp32agent
           if [[ "$GOOS" == darwin ]]; then
+            minos=$(otool -l dist/pkg/$exe | awk '/LC_BUILD_VERSION/ {f=1} f && $1 == "minos" {print $2; exit}')
+            echo "macOS minimum: $minos"
+            [ "${minos%%.*}" -le 12 ] 2>/dev/null || { echo "built for macOS $minos, must be 12.0 or lower (issue #224)"; exit 1; }
             test "$(lipo -archs "$binary")" = "$GOARCH"
             otool -L "$binary" | grep -F 'CoreBluetooth.framework/'
             if ! codesign --verify "$binary"; then codesign --force --sign - "$binary"; fi
@@ -116,12 +124,18 @@ jobs:
     concurrency: cli-release-${{ github.ref }}
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           pattern: esp32agent_*
           path: dist
           merge-multiple: true
+      - name: Build provenance (gh attestation verify <archive> -R catcursor/esp32-iphone-agent)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/esp32agent_*
       - name: Generate release manifest and checksums
         working-directory: dist
         run: |

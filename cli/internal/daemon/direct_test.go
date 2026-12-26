@@ -110,7 +110,7 @@ func TestDirectSessionReconnectAndSelection(t *testing.T) {
 	if _, age := c.Status(); age >= 0 {
 		t.Fatal("new session retained the disconnected board's status")
 	}
-	if got := strings.Join(b.Commands, ","); got != "stream on,stream on,key esc" {
+	if got := strings.Join(b.Commands, ","); got != "stream on at 0,stream on at 0,key esc" {
 		t.Fatalf("unexpected commands %q", got)
 	}
 }
@@ -182,7 +182,7 @@ func TestDirectNetworkCommands(t *testing.T) {
 			if r.Status != "ok" || strings.Contains(string(raw), "private") || !strings.Contains(string(raw), "desk") {
 				t.Fatalf("net credentials or missing public fields (%s)", mode)
 			}
-			if got := strings.Join(b.Commands[before:], ","); got != "net" && got != "stream on,net" {
+			if got := strings.Join(b.Commands[before:], ","); got != "net" && got != "stream on at 0,net" {
 				t.Fatalf("unexpected public status request %q", got)
 			}
 		}

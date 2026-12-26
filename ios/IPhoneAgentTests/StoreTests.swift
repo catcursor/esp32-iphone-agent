@@ -82,6 +82,27 @@ import XCTest
         XCTAssertEqual(try Actions.parseCommand("say \"你好，我是助手\""), ["action": .str("say"), "text": .str("你好，我是助手")])
     }
 
+    /// A call asked for while the app was in the background (Siri, Shortcuts, a widget): the guide waits and goes up
+    /// only once the app is active. Our test iPhone X: the sheet presented from the background crashed UIKit.
+    func testTheCallGuideWaitsForTheAppToBeActive() {
+        let seen = CallGuide.seen
+        defer { CallGuide.seen = seen }
+        CallGuide.seen = false
+        let guide = CallGuide()
+        XCTAssertTrue(guide.holds("打电话给妈妈", intent: nil))
+        XCTAssertNotNil(guide.pending)
+        XCTAssertNil(guide.shown, "nothing is presented while it only waits")
+        guide.show(active: false)
+        XCTAssertNil(guide.shown, "not from the background")
+        guide.show(active: true)
+        XCTAssertEqual(guide.shown?.task, "打电话给妈妈")
+        guide.closed()
+        XCTAssertNil(guide.shown)
+        XCTAssertNil(guide.pending, "dismissed: nothing waits any more")
+        guide.show(active: true)
+        XCTAssertNil(guide.shown)
+    }
+
     func testDeletingRunRemovesRecordingAndPersistsAfterReload() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -98,6 +119,29 @@ import XCTest
         XCTAssertTrue(store.runs.isEmpty)
         store.reload()
         XCTAssertTrue(store.runs.isEmpty)
+    }
+
+    /// Runs tab › Delete All Runs: every run but the one in progress goes; Delete Failed Runs keeps the done ones too.
+    func testBulkDeleteRemovesAllButTheActiveRun() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lasts = ["20261120-100000": "done", "20261120-100100": "error", "20261120-100200": "stopped", "20261120-100300": "error"]
+        for (name, last) in lasts {
+            let folder = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("{\"kind\":\"task\",\"task\":\"t\"}\n{\"kind\":\"step\",\"action\":\"\(last)\"}\n".utf8)
+                .write(to: folder.appendingPathComponent("steps.jsonl"))
+        }
+        let store = RunStore(traces: TraceStore(root: root))
+        store.reload()
+        let active = "20261120-100300"  // in progress: its swipe is disabled, so bulk delete skips it too
+
+        let failed = AppModel.bulkDeletable(store.runs, failedOnly: true) { $0.id != active }
+        XCTAssertEqual(failed.map(\.id), ["20261120-100100"])
+
+        for run in AppModel.bulkDeletable(store.runs, failedOnly: false, canDelete: { $0.id != active }) { try store.delete(run) }
+        store.reload()
+        XCTAssertEqual(store.runs.map(\.id), [active])
     }
 
     func testFailedDiskRemovalKeepsRunVisibleAndReportsError() throws {
@@ -136,6 +180,30 @@ import XCTest
         XCTAssertEqual(card.storedRun?.id, stored.id)
         XCTAssertNil(RunCardSnapshot.select(running: false, liveTask: "Deleted task", liveSteps: oldSteps,
                                            liveFrame: Data([1]), storedRun: nil))
+    }
+
+    func testDeletingLastRunCardsRunHidesTheCard() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let traces = TraceStore(root: root)
+        for (folder, task) in [("20260101-090000", "Older run"), ("20260101-100000", "Last run")] {
+            traces.open(root.appendingPathComponent(folder))
+            traces.write(kind: "task", ["task": .str(task)])
+        }
+        let id = "20260101-100000"
+        let store = RunStore(traces: traces)
+        store.reload()
+        let card = try XCTUnwrap(RunCardSnapshot.select(running: false, liveTask: "", liveSteps: [], liveFrame: nil,
+                                                       storedRun: store.run(id)))
+        let target = try XCTUnwrap(card.storedRun)
+        XCTAssertEqual(target.id, id)
+
+        try store.delete(target)
+
+        XCTAssertNil(store.run(id))
+        XCTAssertEqual(store.runs.map(\.task), ["Older run"])
+        XCTAssertNil(RunCardSnapshot.select(running: false, liveTask: "", liveSteps: [], liveFrame: nil,
+                                           storedRun: store.run(id)))
     }
 
     func testActiveRunCardUsesLiveProgressAndOffersNoStoredDeleteTarget() throws {
@@ -184,6 +252,14 @@ import XCTest
         XCTAssertTrue(store.imported.isEmpty)
     }
 
+    /// Manina AI Search without a key: the switch stays as the user left it, but the tool is not in use.
+    func testManinaSearchNeedsAKey() {
+        let store = ToolStore(defaults: UserDefaults(suiteName: "tools-" + UUID().uuidString)!)
+        XCTAssertTrue(store.enabled.contains(ToolStore.handsy.id), "on by default")
+        XCTAssertFalse(store.usable(ToolStore.handsy, keyed: false))
+        XCTAssertTrue(store.usable(ToolStore.handsy, keyed: true))
+    }
+
     func testPruneKeepsNewestAndReferencedRunsAndFitsTheBudget() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("prune-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -202,6 +278,23 @@ import XCTest
         XCTAssertEqual(left, ["20261101-100000", "20261104-100000"])
     }
 
+    /// Debug builds keep every trace, video too (2026-11-27: the 300 MB budget deleted a night of test runs before
+    /// they were copied off); Release still drops old runs' video.
+    func testDebugBuildsKeepEveryTrace() throws {
+        XCTAssertTrue(TraceStore.keepsAll, "tests run a Debug build")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("keep-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root); TraceStore.keepsAll = true }
+        let video = root.appendingPathComponent("20261101-100000/video")
+        try FileManager.default.createDirectory(at: video, withIntermediateDirectories: true)
+        try Data(count: 10).write(to: video.appendingPathComponent("0001.jpg"))
+        let store = TraceStore(root: root), later = Date().addingTimeInterval(30 * 86_400)
+        store.pruneVideo(now: later)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: video.path))
+        TraceStore.keepsAll = false  // as in Release
+        store.pruneVideo(now: later)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: video.path))
+    }
+
     func testPruneKeepsEachIntentsNewestRun() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("prune-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -215,5 +308,74 @@ import XCTest
         }
         let removed = TraceStore.prune(root, keep: [], budget: 1)
         XCTAssertEqual(removed, ["20261101-100000", "20261103-100000"], "A's older run and the run of no intent go")
+    }
+
+    /// Home's drag (2026-12-07): the new order is the list's, and it is kept.
+    func testIntentsKeepTheOrderTheyAreDraggedInto() {
+        let defaults = UserDefaults(suiteName: "intent-order-\(UUID())")!
+        let store = IntentStore(defaults: defaults)
+        let names = store.items.map(\.name)
+        store.move(from: [0], to: names.count)  // the first to the end
+        XCTAssertEqual(store.items.map(\.name), Array(names.dropFirst()) + [names[0]])
+        XCTAssertEqual(IntentStore(defaults: defaults).items.map(\.name), store.items.map(\.name))
+        store.move(from: [store.items.count - 1], to: 0)  // and back
+        XCTAssertEqual(IntentStore(defaults: defaults).items.map(\.name), names)
+    }
+
+    /// A template's blanks are filled for one run (FillBlanksSheet, 2026-12-07): each blank once, in order.
+    func testATemplatesBlanksAreFilledForOneRun() {
+        let text = "给[联系人]发短信：[内容]"
+        XCTAssertEqual(FillBlanksSheet.blanks(in: text), ["[联系人]", "[内容]"])
+        XCTAssertEqual(FillBlanksSheet.filled(text, blanks: ["[联系人]", "[内容]"], values: [" 张三 ", "晚点到"]), "给张三发短信：晚点到")
+        let twice = "Call [who] and tell [who] about [topic]"
+        XCTAssertEqual(FillBlanksSheet.blanks(in: twice), ["[who]", "[topic]"])
+        XCTAssertEqual(FillBlanksSheet.filled(twice, blanks: ["[who]", "[topic]"], values: ["Mom", "dinner"]),
+                       "Call Mom and tell Mom about dinner")
+        XCTAssertEqual(FillBlanksSheet.blanks(in: "打开备忘录写 hello"), [])
+        XCTAssertFalse(IntentStore.unfilled(FillBlanksSheet.filled(text, blanks: ["[联系人]", "[内容]"], values: ["a", "b"])))
+    }
+
+    /// An intent's learned steps name their run by its time, not its folder name (2026-12-07).
+    func testALearnedRunIsNamedByItsTime() {
+        let date = DateComponents(calendar: .current, year: 2026, month: 12, day: 7, hour: 1, minute: 26).date!
+        let shown = IntentDetailView.runTime("20261207-012600")
+        XCTAssertEqual(shown, date.formatted(.dateTime.month(.abbreviated).day().hour().minute()))
+        XCTAssertFalse(shown.contains("2026"))
+        XCTAssertEqual(IntentDetailView.runTime("20261207-012600", date: date), shown)
+        XCTAssertEqual(IntentDetailView.runTime("rec-odd"), "rec-odd")  // not a time: as it is
+    }
+
+    /// Any [words] is a blank (2026-12-07), 【】 and ［］ too; not an empty or overlong pair, not across lines.
+    func testAnyBracketedWordsAreABlank() {
+        let text = "提醒我 [时间] 去【地点】，带上［东西］，[时间] 前出发"
+        XCTAssertEqual(IntentStore.blanks(in: text), ["[时间]", "【地点】", "［东西］"])
+        XCTAssertEqual(IntentStore.blanks(in: text).map(FillBlanksSheet.label), ["时间", "地点", "东西"])
+        XCTAssertEqual(FillBlanksSheet.filled(text, blanks: IntentStore.blanks(in: text), values: ["8点", "公司", "电脑"]),
+                       "提醒我 8点 去公司，带上电脑，8点 前出发")
+        XCTAssertTrue(IntentStore.unfilled("Remind me at [time]"))
+        for plain in ["打开设置", "选第 [ ] 项", "[]", "[" + String(repeating: "长", count: 21) + "]", "[a\nb]"] {
+            XCTAssertFalse(IntentStore.unfilled(plain), plain)
+        }
+        XCTAssertEqual(IntentStore.blankName("[ 联系人 ]"), "联系人")
+        XCTAssertEqual(ShortcutRun.fill("提醒我 [时间] 去【地点】", input: "8点\n公司"), "提醒我 8点 去公司")
+    }
+
+    /// An intent with recorded or learned steps keeps its brackets as text (2026-12-07): it was saved from what was
+    /// done, so it replays as before; only the six template blanks still count there. A typed one: any [words].
+    func testBracketsInARecordedIntentAreText() {
+        var typed = SavedTask(name: "t", prompt: "Search [iPhone 17] and text [who]")
+        XCTAssertEqual(typed.blanks, ["[who]"], "an intent from before the rule: only the six template blanks")
+        typed.typedBlanks = true
+        XCTAssertEqual(typed.blanks, ["[iPhone 17]", "[who]"])
+        typed.steps = [RecordedStep(action: ["action": .str("tap")], sure: true, frame: nil)]
+        XCTAssertEqual(typed.blanks, ["[who]"], "recorded steps: its words describe what was done")
+        var saved = SavedTask(name: "s", prompt: "打开【微信】看看消息")
+        saved.typedBlanks = true
+        saved.refRun = "20261201-101010"
+        XCTAssertFalse(saved.unfilled)
+        XCTAssertEqual(ShortcutRun.fill(saved.prompt, input: "", any: saved.anyBlanks), saved.prompt)
+        let store = IntentStore(defaults: UserDefaults(suiteName: "blanks-\(UUID())")!)
+        store.add(name: "r", prompt: "Remind me at 【time】")
+        XCTAssertEqual(store.items[0].blanks, ["【time】"], "a new intent: any [words]")
     }
 }

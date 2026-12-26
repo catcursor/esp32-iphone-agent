@@ -39,29 +39,41 @@ type Conn struct {
 	pending     map[string]chan string
 	status      map[string]any
 	statusAt    time.Time
+	// When the board last got a frame from AirPlay, from the latest status's vage (#192). Zero: unknown (that
+	// status had no vage: older firmware leaves it out of the compact status; or no frame yet).
+	airplayAt time.Time
+	lastMove  time.Time // the last pointer move sent (move, home): it changes the mirrored screen
 
 	re             *video.Reassembler
 	dec            *video.Decoder
-	decoderGen     uint64 // callbacks from a closed FFmpeg process must not update a new session
+	epoch          uint64    // callbacks from a previous decoder cannot publish into this stream
+	inStep         bool      // dec has every AU up to lastTS: a new session or a gap goes on from there (`stream on at`)
+	lastTS         uint32    // board ms of the last AU dec got
+	gaps           int       // re.Gaps when the stream was last in order
+	gapAt          time.Time // when units went missing and nothing went on from lastTS yet (zero: in order)
+	askedAt        time.Time // the last `stream on at` sent after a gap
 	ffmpeg         string
 	frame          image.Image
+	latestVideoTS  uint32 // newest received video frame, including after the GOP replay buffer fills
+	boardVideoTS   uint32 // latest captured AU according to a single full status (up - vage)
+	haveBoardVideo bool
+	captureTS      uint32 // board milliseconds for the decoded frame, when supplied
 	frameHash      uint64
 	captured       time.Time  // when the board got the shown frame (local clock)
-	captureTS      uint32     // board milliseconds for the decoded frame, when supplied
 	updated        time.Time  // when it was decoded here
 	changed        time.Time  // when the shown image last differed from the one before
 	offset         *int64     // local ms − board ms, the smallest seen (≈ the link latency)
 	config         []byte     // last SPS/PPS, for screencapture
 	gop            []video.AU // AUs since the last IDR, so a new screencapture starts at once
-	latestVideoTS  uint32     // newest received video frame, including after the GOP replay buffer fills
-	boardVideoTS   uint32     // latest captured AU according to a single full status (up - vage)
-	haveBoardVideo bool
 	subs           map[chan video.AU]bool
 	frameSubs      map[chan image.Image]bool
 	wake           chan struct{} // closed and replaced on every new frame
 
 	onApp      func() // the board said the app is using it
 	ptr        *pointer.Pointer
+	phone      string // the phone ptr's calibration is for (status src); "": not known when it was loaded
+	pace       int    // the board's move pacing ("pace"), asked once a calibration is in use; 0: not known
+	paceAsked  bool
 	lastInput  time.Time // when the latest screen-affecting HID command was issued
 	buttonDown bool      // distinguish a drag release from a calibration reset
 	lastShot   time.Time
@@ -73,6 +85,11 @@ type Conn struct {
 
 	hear      *hearing    // phone audio transcribed here (listen.go); nil: never
 	rawWanted func() bool // ask each session for the raw audio
+
+	share     *phoneLink // the Android app's screen share (android.go); nil: not connected
+	shareWhy  string     // why the last one ended, as the app said
+	shareMode string     // the phone's pointer as the app last said: "abs" (pen) or "mouse"
+	shareDial sync.Mutex // one dial at a time
 }
 
 // KeyGap separates key and type commands: sent back to back, iOS dropped a backspace (2026-10-21).
@@ -101,22 +118,24 @@ func (c *Conn) attach(s *proto.Session, via string, l proto.Link) error {
 	}
 	quit := make(chan struct{})
 	c.sess, c.via, c.quit, c.links = s, via, quit, c.links+1
+	if via == "ble" { // maybe a rebooted board, with new firmware: ask its pacing again
+		c.pace, c.paceAsked = 0, false
+	}
 	if via == "ble" {
 		if c.bleLink != nil && c.bleLink != l {
 			c.bleLink.Close()
 		}
 		c.bleLink = l
 	}
-	c.re = video.NewReassembler()
+	// The decoder stays: start() asks the board to go on from its last AU, and whatever the board sends again
+	// (a firmware without `stream on at` starts over from the GOP) is dropped by timestamp in onVideo.
+	c.re, c.gaps, c.gapAt = video.NewReassembler(), 0, time.Time{}
 	c.haveBoardVideo = false
-	if via == "wifi" && c.wifi == nil {
-		// A reconnect can follow a reboot. Its clock, screen and status belong to the new session.
-		c.offset, c.frame, c.config, c.gop = nil, nil, nil, nil
-		c.latestVideoTS, c.captureTS = 0, 0
-		c.captured, c.updated, c.changed = time.Time{}, time.Time{}, time.Time{}
+	if via == "wifi" && c.wifi == nil && old == nil {
+		c.resetVideo()
 		c.status, c.statusAt = map[string]any{}, time.Time{}
+		c.pace, c.paceAsked = 0, false
 	}
-	c.closeDecoder() // the new stream starts over from the GOP
 	c.signalFrameWaiters()
 	c.mu.Unlock() // pending commands stay: the board sends their replies on the new session
 	if old != nil && oldVia == "wifi" {
@@ -128,14 +147,46 @@ func (c *Conn) attach(s *proto.Session, via string, l proto.Link) error {
 
 // start turns on the CLI's video stream on a fresh session; also the client's proof of K (the board sends
 // nothing before it), so the board moves the session to this link now.
+// It goes on from the decoder's last AU: after the GOP fills, starting over from its IDR is no longer possible.
 func (c *Conn) start() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err := c.Send(ctx, "stream on")
+	_, err := c.Send(ctx, "stream on at "+strconv.FormatUint(uint64(c.resumePoint()), 10))
+	if err != nil && strings.HasPrefix(err.Error(), "usage") { // a firmware without `stream on at`
+		_, err = c.Send(ctx, "stream on")
+	}
 	if err == nil && c.rawWanted != nil && c.rawWanted() && c.Via() == "wifi" {
 		c.Send(ctx, "listen raw on") // the board forgets it with every session
 	}
 	return err
+}
+
+// resumePoint is the board timestamp the decoder is in step up to, 0 if it has nothing to go on from.
+func (c *Conn) resumePoint() uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dec == nil || !c.inStep {
+		return 0
+	}
+	return c.lastTS
+}
+
+// askResume asks the board to go on from the decoder's last AU (or over from the IDR) after units went missing and
+// none of them came again: a board that retries a failed send by itself (VF_RESUME) needs no asking. Holds mu.
+func (c *Conn) askResume(now time.Time) {
+	if c.gapAt.IsZero() || now.Sub(c.gapAt) < time.Second || now.Sub(c.askedAt) < 2*time.Second {
+		return
+	}
+	c.askedAt = now
+	ts := uint32(0)
+	if c.dec != nil && c.inStep {
+		ts = c.lastTS
+	}
+	go func() { // after mu is released
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		c.Send(ctx, "stream on at "+strconv.FormatUint(uint64(ts), 10))
+	}()
 }
 
 func (c *Conn) detach(s *proto.Session, why error) {
@@ -155,15 +206,39 @@ func (c *Conn) detach(s *proto.Session, why error) {
 		close(ch)
 		delete(c.pending, id)
 	}
-	c.closeDecoder()
+	if c.share == nil { // Android screen sharing has its own connection
+		c.resetVideo()
+	}
 	c.signalFrameWaiters()
 	log.Printf("%s: session ended: %v", c.ID, why)
+}
+
+// resetVideo discards the decoder's timeline, including the displayed frame. A new board
+// clock may start at zero. A live link handoff keeps the decoder and skips this reset.
+// Caller holds mu.
+func (c *Conn) resetVideo() {
+	if c.dec != nil {
+		c.dec.Close()
+		c.dec = nil
+	}
+	c.epoch++
+	c.inStep, c.lastTS, c.offset = false, 0, nil
+	c.config, c.gop = nil, nil
+	c.re, c.gaps = video.NewReassembler(), 0
+	c.gapAt, c.askedAt = time.Time{}, time.Time{}
+	c.frame, c.frameHash = nil, 0
+	c.captured, c.updated, c.changed = time.Time{}, time.Time{}, time.Time{}
+	c.airplayAt, c.lastMove = time.Time{}, time.Time{}
+	c.latestVideoTS, c.captureTS, c.haveBoardVideo = 0, 0, false
+	c.checkedSize = image.Point{}
+	c.signalFrameWaiters()
 }
 
 func (c *Conn) close() {
 	if c.wifi != nil {
 		c.wifi.stop()
 	}
+	c.closePhone()
 	c.mu.Lock()
 	s, bl := c.sess, c.bleLink
 	c.bleLink = nil
@@ -216,9 +291,9 @@ func (c *Conn) read(s *proto.Session, quit chan struct{}) {
 			}
 			c.mu.Unlock()
 		case 's':
-			c.onStatus(m.Data)
+			c.onSessionStatus(s, m.Data)
 		case 'v':
-			c.onVideo(m.Data, m.Gap)
+			c.onVideo(s, m.Data, m.Gap)
 		case 'a':
 			c.onAudio(m.Data, m.Gap)
 		}
@@ -310,14 +385,18 @@ func (c *Conn) appBusy() {
 	}
 }
 
-// onStatus merges a status notify; the compact one only carries a few keys.
-func (c *Conn) onStatus(b []byte) {
+// onSessionStatus merges a status notify; the compact one only carries a few keys.
+func (c *Conn) onSessionStatus(s *proto.Session, b []byte) {
 	var m map[string]any
 	if json.Unmarshal(b, &m) != nil {
 		return
 	}
 	now := time.Now()
 	c.mu.Lock()
+	if c.sess != s {
+		c.mu.Unlock()
+		return
+	}
 	notify := false
 	defer func() {
 		c.mu.Unlock()
@@ -325,6 +404,10 @@ func (c *Conn) onStatus(b []byte) {
 			c.appBusy()
 		}
 	}()
+	// The mirrored phone can change without a Wi-Fi reconnect or a resize.
+	if src, ok := m["src"].(string); ok && src != c.status["src"] {
+		c.checkedSize = image.Point{}
+	}
 	for k, v := range m {
 		if sub, ok := v.(map[string]any); ok {
 			if old, ok := c.status[k].(map[string]any); ok {
@@ -337,6 +420,10 @@ func (c *Conn) onStatus(b []byte) {
 		c.status[k] = v
 	}
 	c.statusAt = now
+	c.airplayAt = time.Time{}
+	if vage, ok := m["vage"].(float64); ok && vage > 0 {
+		c.airplayAt = now.Add(-time.Duration(vage) * time.Millisecond)
+	}
 	notify = m["owner"] == "app" || m["busy"] == float64(1)
 	if ap, has := m["ap"]; has && ap != "streaming" || notify || num(m["fz"]) == 1 {
 		c.checkedSize = image.Point{}
@@ -354,6 +441,9 @@ func (c *Conn) onStatus(b []byte) {
 		c.haveBoardVideo = false
 	}
 	c.signalFrameWaiters()
+	if m["ap"] == "streaming" && m["owner"] != "app" {
+		c.askResume(now) // the board sends a status every second: units still missing since a gap
+	}
 }
 
 // learnClock must hold mu.
@@ -369,9 +459,12 @@ func (c *Conn) learnClock(now time.Time, boardMs uint32) {
 	}
 }
 
-func (c *Conn) onVideo(chunk []byte, gap bool) {
+func (c *Conn) onVideo(s *proto.Session, chunk []byte, gap bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.sess != s {
+		return
+	}
 	if gap {
 		c.re.Lost()
 	}
@@ -379,9 +472,18 @@ func (c *Conn) onVideo(chunk []byte, gap bool) {
 		c.learnClock(time.Now(), binary.LittleEndian.Uint32(chunk[3:]))
 	}
 	au := c.re.Feed(chunk)
+	if c.re.Gaps != c.gaps && c.gapAt.IsZero() {
+		c.gapAt = time.Now()
+	}
 	if au == nil {
 		return
 	}
+	c.gaps = c.re.Gaps
+	// a config unit carries the IDR's timestamp (the simulated board: the same one): it neither counts nor is dropped
+	if c.dec != nil && c.inStep && au.Flags&video.Config == 0 && int32(au.TS-c.lastTS) <= 0 {
+		return // the decoder has it: sent again after a reconnect or a retried send
+	}
+	c.gapAt = time.Time{}
 	if au.Flags&video.Config == 0 {
 		c.latestVideoTS = au.TS
 	}
@@ -400,22 +502,38 @@ func (c *Conn) onVideo(chunk []byte, gap bool) {
 		}
 	}
 	if c.dec == nil && c.ffmpeg != "" && au.Flags&(video.Config|video.IDR) != 0 {
-		generation := c.decoderGen
-		d, err := video.NewDecoder(c.ffmpeg, func(f video.Frame) { c.decodedFrame(generation, f) })
+		epoch := c.epoch
+		d, err := video.NewDecoder(c.ffmpeg, func(f video.Frame) { c.onFrame(epoch, f) })
 		if err != nil {
 			log.Printf("%s: decoder: %v", c.ID, err)
 			c.ffmpeg = ""
 			return
 		}
 		c.dec = d
+		go func() {
+			<-d.Done()
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.dec == d {
+				c.resetVideo()
+				c.gapAt = time.Now()
+			}
+		}()
 		if au.Flags&video.Config == 0 && c.config != nil {
 			d.Write(video.AU{Flags: video.Config, Data: c.config})
 		}
 	}
-	if c.dec != nil && !c.dec.Write(*au) {
-		log.Printf("%s: decoder fell behind or stopped (%v); restarting at the next IDR", c.ID, c.dec.Err())
-		c.closeDecoder()
-		c.re.Lost()
+	if c.dec == nil {
+		return
+	}
+	if !c.dec.Write(*au) {
+		log.Printf("%s: decoder fell behind or stopped, restarting at the next IDR", c.ID)
+		c.resetVideo()
+		c.gapAt = time.Now()
+		return
+	}
+	if au.Flags&video.Config == 0 {
+		c.lastTS, c.inStep = au.TS, true
 	}
 }
 
@@ -427,15 +545,7 @@ func hashImage(img image.Image) uint64 {
 	return h.Sum64()
 }
 
-// Both helpers run with mu held.
-func (c *Conn) closeDecoder() {
-	if c.dec != nil {
-		c.dec.Close()
-		c.dec = nil
-		c.decoderGen++
-	}
-}
-
+// Caller holds mu.
 func (c *Conn) signalFrameWaiters() {
 	if c.wake != nil {
 		close(c.wake)
@@ -443,30 +553,43 @@ func (c *Conn) signalFrameWaiters() {
 	}
 }
 
-func (c *Conn) decodedFrame(generation uint64, f video.Frame) {
-	now := time.Now()
+func (c *Conn) onFrame(epoch uint64, f video.Frame) {
 	hash := hashImage(f.Img)
+	captured := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if generation != c.decoderGen {
+	if epoch != c.epoch {
 		return
 	}
-	c.updated = now
-	c.captured = now
-	c.captureTS = f.TS
 	if c.offset != nil && f.TS != 0 {
-		c.captured = time.UnixMilli(int64(f.TS) + *c.offset)
+		captured = time.UnixMilli(int64(f.TS) + *c.offset)
 	}
+	c.captureTS = f.TS
+	c.publishFrame(f.Img, captured, hash)
+}
+
+// setFrame shows a picture from the Android app's independent connection.
+func (c *Conn) setFrame(img image.Image, captured time.Time) {
+	hash := hashImage(img)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.publishFrame(img, captured, hash)
+}
+
+// publishFrame updates the visible picture and its timestamps together. Caller holds mu.
+func (c *Conn) publishFrame(img image.Image, captured time.Time, hash uint64) {
+	now := time.Now()
+	c.updated, c.captured = now, captured
 	if hash != c.frameHash || c.frame == nil {
 		c.changed = now
 	}
-	if c.frame != nil && c.frame.Bounds().Size() != f.Img.Bounds().Size() {
+	if c.frame != nil && c.frame.Bounds().Size() != img.Bounds().Size() {
 		c.checkedSize = image.Point{}
 	}
-	c.frame, c.frameHash = f.Img, hash
+	c.frame, c.frameHash = img, hash
 	for ch := range c.frameSubs {
 		select {
-		case ch <- f.Img:
+		case ch <- img:
 		default:
 		}
 	}
@@ -494,9 +617,39 @@ func (c *Conn) Status() (map[string]any, time.Duration) {
 	return out, time.Since(c.statusAt)
 }
 
+// StallAfter: a pointer move this old with no frame from AirPlay since means the sender stalled (the app's rule,
+// AppPresence.airplayStalled). The moving pointer changes the screen, so a still screen is no excuse.
+const StallAfter = 4 * time.Second
+
+// stalled reports a video stall since a pointer move at t: the board's last frame from AirPlay (and ours) is older
+// than t, and t is StallAfter ago. Unknown (old firmware without vage, no status yet): not stalled.
+func (c *Conn) stalled(t time.Time) (time.Duration, bool) {
+	if c.android() { // the app sends a frame when the screen changes, and says so when it didn't
+		return 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if t.IsZero() || c.airplayAt.IsZero() || time.Since(t) < StallAfter || c.status["ap"] != "streaming" ||
+		!c.airplayAt.Before(t) || c.captured.After(t) {
+		return 0, false
+	}
+	return time.Since(c.airplayAt), true
+}
+
+// stalledNow: stalled since the last pointer move.
+func (c *Conn) stalledNow() (time.Duration, bool) {
+	c.mu.Lock()
+	t := c.lastMove
+	c.mu.Unlock()
+	return c.stalled(t)
+}
+
 // Screen (pointer.Screen).
 
 func (c *Conn) Live() bool {
+	if c.android() {
+		return c.phoneUp() && c.Frame() != nil
+	}
 	st, _ := c.Status()
 	return st["ap"] == "streaming" && c.Frame() != nil
 }
@@ -584,6 +737,11 @@ func (d device) Send(ctx context.Context, line string) error {
 		defer func() { d.c.lastKey = time.Now() }()
 	}
 	_, err := d.c.Send(ctx, line)
+	if err == nil && (strings.HasPrefix(line, "move ") || line == "home") {
+		d.c.mu.Lock()
+		d.c.lastMove = time.Now()
+		d.c.mu.Unlock()
+	}
 	return err
 }
 

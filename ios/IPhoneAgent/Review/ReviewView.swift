@@ -24,8 +24,8 @@ struct ReviewView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var index = 0
     @State private var playing = false
-    @AppStorage("blurScreens") private var blurScreens = true
-    @State private var revealed = false  // tapped once: this review shows its screens
+    @AppStorage("blurScreens") private var blurScreens = false
+    @State private var flipped = false  // a tap on a screen: hides them (or shows them, with Blur screens on)
     @State private var speed = 1.0
     @State private var showVideo = false
     @State private var videoTime = 0.0
@@ -56,7 +56,7 @@ struct ReviewView: View {
                         .font(.subheadline).multilineTextAlignment(.center)
                     if !app.startingAgent {
                         Button(app.stopping ? LocalizedStringKey("Stopping…") : "Stop", systemImage: "stop.fill") {
-                            Task { await app.stopAgent() }
+                            Task { await app.stopAgent(by: "review") }
                         }
                             .buttonStyle(.bordered)
                             .disabled(app.stopping)
@@ -118,12 +118,12 @@ struct ReviewView: View {
         .background(Color(uiColor: .systemBackground).ignoresSafeArea())
         .safeAreaInset(edge: .bottom) { if !draft.readOnly && outcome != .running { bottomBar } }
         .task(id: [playing, showVideo]) { await autoplay() }
-        .onChange(of: showVideo) { playing = false }
-        .onChange(of: videoTime) { _, t in  // the step follows the video
+        .onValueChange(of: showVideo) { playing = false }
+        .onValueChange(of: videoTime) { _, t in  // the step follows the video
             guard showVideo, let i = steps.lastIndex(where: { ($0.t ?? 0) <= t }), i != index else { return }
             index = i
         }
-        .onChange(of: index) { _, i in
+        .onValueChange(of: index) { _, i in
             Haptics.tick()
             if !playing, let t = steps[safe: i]?.t { videoTime = t }
         }
@@ -182,7 +182,7 @@ struct ReviewView: View {
             Spacer()
             Menu {
                 if let folder = draft.folder {
-                    Button { shareURL = try? TraceStore.zip(folder) } label: {
+                    Button { shareURL = try? TraceStore.zipForSharing(folder, name: "trace.zip") } label: {
                         Label("Export trace", systemImage: "square.and.arrow.up")
                     }
                 }
@@ -225,8 +225,8 @@ struct ReviewView: View {
     private var media: some View {
         TabView(selection: $index) {
             ForEach(Array(steps.enumerated()), id: \.element.id) { i, s in
-                StepFrame(step: s, active: i == index, hidden: blurScreens && !revealed).tag(i).padding(.horizontal, Space.l)
-                    .onTapGesture { revealed = true }
+                StepFrame(step: s, active: i == index, hidden: blurScreens != flipped).tag(i).padding(.horizontal, Space.l)
+                    .onTapGesture { flipped.toggle() }
             }
         }
         .tabViewStyle(.page(indexDisplayMode: .never))

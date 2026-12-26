@@ -25,7 +25,7 @@ func pointerMirror(c *Conn, board *proto.FakeBoard, background image.Image, span
 	c.mu.Unlock()
 	start := time.Now()
 	c.onStatus([]byte(`{"ap":"streaming","up":1000,"vage":0}`))
-	c.onFrame(video.Frame{Img: background, TS: 1000})
+	c.testFrame(video.Frame{Img: background, TS: 1000})
 	previous := board.Handle
 	var pos image.Point
 	board.Handle = func(cmd string) string {
@@ -54,7 +54,7 @@ func pointerMirror(c *Conn, board *proto.FakeBoard, background image.Image, span
 				}
 			}
 		}
-		c.onFrame(video.Frame{Img: img, TS: 1000 + uint32(time.Since(start).Milliseconds())})
+		c.testFrame(video.Frame{Img: img, TS: 1000 + uint32(time.Since(start).Milliseconds())})
 		return result
 	}
 }
@@ -168,7 +168,7 @@ func TestExplicitPointerVerificationReusedOnlyOnCurrentSessionAndSize(t *testing
 	if _, err = s.conn(t.Context(), ""); err != nil {
 		t.Fatal(err)
 	}
-	c.onFrame(video.Frame{Img: img})
+	c.testFrame(video.Frame{Img: img})
 	if c.pointerChecked() {
 		t.Fatal("reused a verification from a previous connection")
 	}
@@ -178,8 +178,8 @@ func TestExplicitPointerVerificationReusedOnlyOnCurrentSessionAndSize(t *testing
 	c.mu.Lock()
 	c.checkedSize, c.checkedLink = img.Bounds().Size(), c.links
 	c.mu.Unlock()
-	c.onFrame(video.Frame{Img: image.NewRGBA(image.Rect(0, 0, 480, 300))})
-	c.onFrame(video.Frame{Img: img})
+	c.testFrame(video.Frame{Img: image.NewRGBA(image.Rect(0, 0, 480, 300))})
+	c.testFrame(video.Frame{Img: img})
 	if c.pointerChecked() {
 		t.Fatal("reused a verification after the display rotated")
 	}

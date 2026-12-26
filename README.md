@@ -31,7 +31,7 @@ Run `esp32agent screenshot --output screen.png`. The reply includes the image pa
 
 `esp32agent calibrate` uses the straight portions of the left and top edges as references. For each axis, it sends the same total distance in one move and then in five moves. The difference in measured travel divided by four gives the pixel offset per additional move. See `data.strokes.x` and `data.strokes.y` in the reply. The CLI applies the measured gain and offset when sending movement commands.
 
-The computer stores one mapping per **board ID**. If you move the board to another iPhone, run `esp32agent calibrate` again even if the screenshot dimensions match. On Windows the default file is `%APPDATA%\esp32agent\calibration-<board-id>.json`. The first positional gesture in a session checks two pointer locations. A change in screen dimensions triggers a fresh check. Run `esp32agent calibrate --verify` to inspect the requested points, observed positions and errors.
+The computer stores a mapping per board and reported phone model (board ID alone when the model is unknown). If you move the board to another iPhone, run `esp32agent calibrate` again even if the screenshot dimensions match. On Windows the default file is `%APPDATA%\esp32agent\calibration-<board-id>-<model>.json`. The first positional gesture in a session checks two pointer locations. A change in screen dimensions triggers a fresh check. Run `esp32agent calibrate --verify` to inspect the requested points, observed positions and errors.
 
 ## Other common commands
 

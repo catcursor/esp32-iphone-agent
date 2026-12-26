@@ -28,6 +28,44 @@ import XCTest
         XCTAssertNil(c.asked)
     }
 
+    /// 2026-11-22: count reached and README written, the run went on tapping: the planner looks once.
+    func testReachedLooksOnceAfterAGestureWhenTheCountIsReachedAndWritten() {
+        let tap: JObject = ["action": .str("tap"), "x": .int(1), "y": .int(2)]
+        let note: JObject = ["action": .str("note"), "text": .str("x")]
+        XCTAssertTrue(Checkpoints.reached([tap], count: (20, 20), wrote: true))
+        XCTAssertFalse(Checkpoints.reached([tap], count: (20, 20), wrote: false), "the result not written yet")
+        XCTAssertFalse(Checkpoints.reached([tap], count: (20, nil), wrote: true), "no total")
+        XCTAssertFalse(Checkpoints.reached([tap], count: (19, 20), wrote: true))
+        XCTAssertFalse(Checkpoints.reached([tap, note], count: (20, 20), wrote: true), "the last step was no gesture")
+        let a = AgentLoop(phone: FakeGestures(), screen: FakeScreen(), actor: FakeModel { _ in "" }, planner: nil, trace: nil)
+        a.checkpointModel = FakeModel { _ in "" }
+        a.checkpoints.used(at: 0)
+        a.notebook.setProgress("20/20")
+        a.resultWritten = true
+        a.steps = [tap]
+        XCTAssertEqual(a.checkpointReason, "reached")
+        a.checkpoints.reachedAsked = true
+        XCTAssertNil(a.checkpointReason, "once per run")
+    }
+
+    func testRevisitedScreenGoesToThePlannerOnTheThirdTime() {
+        func tap(_ x: Int) -> JObject { ["action": .str("tap"), "x": .int(x), "y": .int(500), "shot": .bool(true)] }
+        let note: JObject = ["action": .str("note"), "text": .str("x")]
+        // screens by step index: 0 A, 1 B, 2 A, 3 B, 4 A
+        let screens = ["A", "B", "A", "B", "A"]
+        let same = { (i: Int, j: Int) in screens[i] == screens[j] }
+        let steps = [tap(1), tap(2), tap(3), tap(4), tap(5)]
+        XCTAssertTrue(Checkpoints.revisited(steps, from: 0, same: same), "A for the third time")
+        XCTAssertFalse(Checkpoints.revisited(Array(steps.prefix(3)), from: 0, same: same), "only twice")
+        XCTAssertFalse(Checkpoints.revisited(steps, from: 1, same: same), "counted from the last checkpoint")
+        var noted = steps
+        noted.insert(note, at: 3)  // a notebook row between the second and third A: the run got somewhere
+        let notedSame = { (i: Int, j: Int) in (i == 3 || j == 3) ? false : screens[i < 3 ? i : i - 1] == screens[j < 3 ? j : j - 1] }
+        XCTAssertFalse(Checkpoints.revisited(noted, from: 0, same: notedSame))
+        let all = Array(repeating: tap(1), count: 5)
+        XCTAssertFalse(Checkpoints.revisited(all, from: 0, same: { _, _ in false }), "new screens each time")
+    }
+
     private func agent(actor: FakeModel, planner: FakeModel?) -> AgentLoop {
         let screen = FakeScreen()
         let a = AgentLoop(phone: FakeGestures(), screen: screen, actor: actor, planner: nil, trace: nil)
@@ -49,6 +87,8 @@ import XCTest
     }
 
     func testTheActorsDoneIsCheckedByThePlanner() async throws {
+        Checkpoints.doneCheck = true  // off by default since 2026-11-23; the check itself still works
+        defer { Checkpoints.doneCheck = false }
         let actor = FakeModel { _ in "THINK: found\nDO: done the address" }
         let planner = FakeModel { _ in "THINK: rating missing but not shown\nDO: done address 29 Essex St; no rating shown" }
         let a = agent(actor: actor, planner: planner)
@@ -61,6 +101,8 @@ import XCTest
     }
 
     func testThePlannerCanOverruleADone() async throws {
+        Checkpoints.doneCheck = true  // off by default since 2026-11-23; the check itself still works
+        defer { Checkpoints.doneCheck = false }
         let actor = FakeModel { _ in "THINK: done\nDO: done ok" }, planner = FakeModel { _ in "THINK: not yet\nDO: tap 10 20" }
         let a = agent(actor: actor, planner: planner)
         a.checkpoints.used(at: 0)
@@ -125,8 +167,10 @@ import XCTest
         let free = try await settings.recordingClient()
         XCTAssertNil(free, "Manina AI Free: not this install (the server never said recording)")
         guard settings.provider == .handsyTrial else { return }  // a build without the free line
+        let offered = Trial.keysOffered
+        Trial.keysOffered = true  // keys exist only in the store build
         Trial.shared.setKey("hsk_test_" + String(repeating: "k", count: 43))
-        defer { Trial.shared.setKey("") }
+        defer { Trial.shared.setKey(""); Trial.keysOffered = offered }
         let paid = try await settings.recordingClient()
         XCTAssertEqual(paid?.model, Trial.recordingModel, "a Manina AI key pays for recordings")
         XCTAssertEqual(try Trial.shared.recordingHeaders()["Authorization"], "Bearer hsk_test_" + String(repeating: "k", count: 43))

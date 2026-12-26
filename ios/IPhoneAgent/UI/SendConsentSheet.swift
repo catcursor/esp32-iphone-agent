@@ -16,7 +16,7 @@ struct SendConsentSheet: View {
                 SendConsentParts(settings: settings, model: model, jev: jev)
                 SendConsentFooter(policy: jev && JevConsent.target == JevConsent.handsy ? Trial.privacyURL : nil)
             }
-            .listSectionSpacing(Space.l)
+            .sectionSpacing(Space.l)
             .navigationTitle(model && jev ? "Allow Sending to Both?" : "Allow Sending?")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Not Now") { dismiss() } } }
@@ -88,7 +88,7 @@ struct SendConsentParts: View {
 
     private var jevPart: some View {
         Section {
-            recipient("bolt", "Jev (decision model)",
+            recipient("bolt", "Manina AI",
                       jevOwnKey ? String(localized: "TypeSafe, on your own key")
                                 : String(localized: "Holomix, Inc. (Manina AI) and its provider TypeSafe"))
             item("photo", "A screenshot of your mirrored screen at every step")

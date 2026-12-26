@@ -17,6 +17,7 @@ struct ModelFieldsSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
+        .chatGPTSignInHost()
     }
 }
 
@@ -31,7 +32,7 @@ struct JevFieldsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
+                HeaderSection {
                     Picker("Runs on", selection: $ownKey) {
                         Text(verbatim: "Manina AI").tag(false)
                         Text("TypeSafe, your key").tag(true)
@@ -46,12 +47,12 @@ struct JevFieldsSheet: View {
                     }
                 } footer: {
                     Text(ownKey ? "Steps go straight from this iPhone to TypeSafe on your key; Manina AI gets nothing. The key stays in this iPhone's Keychain."
-                         : "Steps go to Jev on Manina AI's server, free of charge.")
+                         : "Steps go to Manina AI's server, free of charge.")
                 }
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
-                Section {
+                HeaderSection {
                     VStack(alignment: .leading, spacing: Space.xs) {
-                        LabeledContent("Confidence needed", value: threshold.formatted(.percent.precision(.fractionLength(0))))
+                        Labeled("Confidence needed", value: threshold.formatted(.percent.precision(.fractionLength(0))))
                         Slider(value: $threshold, in: JevConfig.thresholdRange, step: 0.05)
                             .accessibilityLabel(Text("Confidence needed"))
                         Text("Suggested: \(JevConfig.suggestedRange.lowerBound.formatted(.percent.precision(.fractionLength(0))))–\(JevConfig.suggestedRange.upperBound.formatted(.percent.precision(.fractionLength(0))))")
@@ -61,16 +62,16 @@ struct JevFieldsSheet: View {
                         Button("Reset to Default") { threshold = JevConfig.defaultThreshold }
                     }
                 } footer: {
-                    Text("Jev takes a step only when it is at least this sure; otherwise the Large Language Model decides. Lower is faster, higher is more careful. Manina AI's server may ask for more on some kinds of steps.")
+                    Text("Manina AI takes a step only when it is at least this sure; otherwise the Large Language Model decides. Lower is faster, higher is more careful. Manina AI's server may ask for more on some kinds of steps.")
                 }
                 if ownKey, let url = URL(string: "https://typesafe.ai") {
                     Section { KeyLinkRow(title: "Get a TypeSafe key", url: url) }
                 }
             }
-            .navigationTitle("Jev")
+            .navigationTitle(Text(verbatim: "Manina AI"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .onChange(of: apiKey) { Keychain.set(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), for: JevConfig.keychainAccount)
+            .onValueChange(of: apiKey) { Keychain.set(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), for: JevConfig.keychainAccount)
                 DebugLog.redact([apiKey]) }
         }
     }
@@ -113,8 +114,8 @@ struct JevConsentSection: View {
 
     var body: some View {
         if Trial.available, granted || JevConsent.granted {
-            Section {
-                LabeledContent("Jev", value: String(localized: "Allowed"))
+            HeaderSection {
+                Labeled("Jev", value: String(localized: "Allowed"))
                 Button("Withdraw", role: .destructive) {
                     JevConsent.revoke()
                     Analytics.capture("jev_consent", ["granted": false])

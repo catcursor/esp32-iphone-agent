@@ -56,10 +56,16 @@ void airplay_request_keyframe(void);
 bool airplay_keyframe_supported(void);
 // The board joined a home network without a restart: advertise over mDNS again (a new responder). The one set up for
 // the hotspot was not found there (2026-11-17). Going back to the hotspot restarts the board instead (netcfg.cpp).
+// The hardware model of the device whose SETUP started the mirror stream ("iPad15,3"), "" when none.
+const char *airplay_source(void);
+// Stop the responder before tearing down Wi-Fi. Advertise again once the new network is up.
+void airplay_stop_advertising(void);
 void airplay_readvertise(void);
 // Display advertised in /info from the next mirroring session on.
 void airplay_set_display(uint16_t width, uint16_t height, uint8_t max_fps);
 airplay_audio_stats airplay_audio(void);
+// Mirror data connections accepted since boot: one per mirroring session, more if the sender reconnected.
+uint32_t airplay_data_conns(void);
 
 #ifdef __cplusplus
 }

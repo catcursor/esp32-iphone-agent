@@ -43,6 +43,12 @@ struct JevAnswer: Decodable, Equatable {
         switch reason {
         case "region_blocked":
             return String(localized: "Jev isn't available in your region, so your model takes every step of this run.")
+        case "key_invalid" where !JevConfig.ownActive:  // our gateway: the Manina AI key (store builds)
+            return String(localized: "Manina AI refused your key, so your model takes every step of this run.")
+        case "key_balance":
+            return String(localized: "Your Manina AI key is out of credit, so your model takes every step of this run.")
+        case "key_limit":
+            return String(localized: "Your Manina AI key reached its spending limit, so your model takes every step of this run.")
         case "key_invalid":
             return String(localized: "TypeSafe refused your Jev key. Check it in Settings; your model takes every step of this run.")
         case "no_credit":
@@ -55,6 +61,12 @@ struct JevAnswer: Decodable, Equatable {
 
 @MainActor protocol JevStepping: AnyObject {
     func step(_ input: JevStepInput) async throws -> JevAnswer
+    /// Open the connection to Jev's host at the run's start: its 2.5 s budget has no room for a cold TLS handshake.
+    func warm()
+}
+
+extension JevStepping {
+    func warm() {}
 }
 
 /// Own-model runs: the app asks Jev's server itself, with a ticket from the free line's server (Trial).
@@ -69,13 +81,11 @@ struct JevAnswer: Decodable, Equatable {
          ticket: @escaping () async throws -> String = { try await Trial.shared.jevTicket() }) {
         self.url = url
         self.ticket = ticket
-        self.session = session ?? {
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = Self.timeout
-            config.timeoutIntervalForResource = Self.timeout
-            return URLSession(configuration: config)
-        }()
+        // one for every run (NetPool): a new session per run made each run's first Jev step open its own connection
+        self.session = session ?? NetPool.session(request: Self.timeout, resource: Self.timeout, ephemeral: true)
     }
+
+    func warm() { if let url { NetPool.warm(GatewayRouter.shared.routed(url), on: session) } }
 
     func step(_ input: JevStepInput) async throws -> JevAnswer {
         guard let url else { throw TrialError.unavailable }
@@ -86,9 +96,11 @@ struct JevAnswer: Decodable, Equatable {
             "threshold": JevConfig.threshold,
         ]
         if let history = input.history { body["history"] = history }
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: GatewayRouter.shared.routed(url))  // the ticket's region (Trial clears it on a switch)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        // A Manina AI key (store builds) pays for the steps Manina takes; without one they're free.
+        if Trial.shared.keyed { request.setValue("Bearer " + Trial.shared.key, forHTTPHeaderField: "Authorization") }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, response) = try await session.data(for: request)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0

@@ -118,9 +118,27 @@ import XCTest
         XCTAssertTrue(near.measured(target, far, pixels: pixels, confirmed: true))
         XCTAssertFalse(near.pending)
 
-        var single = Recalibration()  // one reading only (not past maxMiss): as before
+        var single = Recalibration()  // one reading only, within `fraction`: aims the next tap; the same again calibrates
+        XCTAssertFalse(single.measured(target, CGPoint(x: 0.2, y: 0.26), pixels: pixels))
+        XCTAssertFalse(single.pending)
+        XCTAssertEqual(single.aimLeft, 1)
         XCTAssertFalse(single.measured(target, CGPoint(x: 0.2, y: 0.26), pixels: pixels))
         XCTAssertTrue(single.pending)
+    }
+
+    /// A landing pinned at the screen's edge for a target well inside: calibrate again at the next tap, even right
+    /// after the last calibration. A target at the edge itself is no sign of anything.
+    func testALandingPinnedAtTheEdgeCalibratesAtTheNextTap() {
+        XCTAssertTrue(Recalibration.pinned(CGPoint(x: 0.068, y: 0.088), CGPoint(x: -0.012, y: 0.073)))
+        XCTAssertTrue(Recalibration.pinned(CGPoint(x: 0.5, y: 0.5), CGPoint(x: 0.5, y: 1.0)))
+        XCTAssertFalse(Recalibration.pinned(CGPoint(x: 0.02, y: 0.5), CGPoint(x: 0.0, y: 0.5)), "aimed at the edge")
+        XCTAssertFalse(Recalibration.pinned(CGPoint(x: 0.5, y: 0.5), CGPoint(x: 0.45, y: 0.5)))
+        var r = Recalibration()
+        XCTAssertFalse(r.tap())
+        r.measured(CGPoint(x: 0.2, y: 0.2), CGPoint(x: 0.2, y: 0.3), pixels: CGSize(width: 1000, height: 2000))
+        XCTAssertTrue(r.tap())  // calibrated at tap 2
+        r.pinnedAtEdge()
+        XCTAssertTrue(r.tap(), "pinned: again at once, not after `every` taps")
     }
 
     /// Far the same way twice soon after a calibration: calibrate again after a few taps, not 15.
@@ -142,6 +160,29 @@ import XCTest
         other.measured(target, CGPoint(x: 0.5, y: 0.6), pixels: pixels)
         other.measured(target, CGPoint(x: 0.05, y: 0.02), pixels: pixels)
         XCTAssertFalse(other.pending, "off the other way: a stray reading, wait as before")
+    }
+
+    /// Taps landing far off for a whole run. Far again right after a re-home calibrates now, even soon after
+    /// the last calibration; failed tries wait longer each time but are never given up.
+    func testFarFromTheCornerCalibratesNowAndFailuresBackOffWithoutGivingUp() {
+        var r = Recalibration()
+        _ = r.tap()
+        r.measured(CGPoint(x: 0.2, y: 0.2), CGPoint(x: 0.2, y: 0.3), pixels: CGSize(width: 1000, height: 2000))
+        XCTAssertTrue(r.tap(), "calibrated")
+        _ = r.tap()
+        XCTAssertTrue(r.farFromCorner(), "one tap later, not 15: the calibration is off")
+        var waits: [Int] = []
+        for _ in 0..<6 {
+            r.finished(ok: false)
+            var n = 0
+            while !r.tap() { n += 1 }
+            waits.append(n + 1)
+        }
+        XCTAssertEqual(waits, [3, 6, 12, 24, 48, 96], "doubling, never given up")
+        r.finished(ok: false)
+        XCTAssertFalse(r.farFromCorner(), "within the wait after a failure: not again at once")
+        r.finished(ok: true)
+        XCTAssertTrue(r.farFromCorner(), "after a good one: at once")
     }
 
     /// The far reading is confirmed from the same wiggle's move back (one wiggle, not two); the next tap starts from

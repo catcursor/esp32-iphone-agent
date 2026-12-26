@@ -75,6 +75,24 @@ enum Vision {
         return beyondPointer(patches(hit, w, h), w)
     }
 
+    /// Whether a back swipe left the page: the top bar (below the status bar, down to 13 %) changed, or most of the
+    /// screen did. A change only further down is not a back: a countdown, a video, or a carousel the swipe slid.
+    /// Judged on the whole screen, such a change hid a swipe that did nothing, and the top-left arrow was never tried.
+    /// `ignore`: where the pointer was or went. Frames that cannot be compared count as taken (no blind tap).
+    static func backTaken(_ before: Data?, _ after: Data?, ignore: [CGPoint] = []) -> Bool {
+        guard let before, let after, let a = image(before), let b = image(after), a.width == b.width, a.height == b.height
+        else { return true }
+        let w = 60, h = 130, counts = kept(ignore), ga = gray(a, w, h), gb = gray(b, w, h), bandEnd = Int(0.13 * Double(h))
+        var band = 0, bandN = 0, all = 0, allN = 0
+        for i in 0..<(w * h) where counts(i, w, h) {
+            let hit = abs(Int(ga.px[i]) - Int(gb.px[i])) > 25
+            allN += 1
+            if hit { all += 1 }
+            if i / w < bandEnd { bandN += 1; if hit { band += 1 } }
+        }
+        return Double(band) > 0.04 * Double(max(bandN, 1)) || Double(all) > 0.6 * Double(max(allN, 1))
+    }
+
     /// A connected patch of changed pixels: its size and bounding box, in pixels.
     struct Patch {
         var n: Int, x0: Int, y0: Int, x1: Int, y1: Int
@@ -147,6 +165,22 @@ enum Vision {
         return rects.reduce(0) { $0 + $1.width * $1.height } > 0.2 ? [] : rects
     }
 
+    /// Where the screen changed between two frames outside `ignore` and `busy` (fractions, padded), for a settle
+    /// wait to learn a spot that keeps changing on its own (VideoFeed.settled). nil: the change covers more than a
+    /// fifth of the screen (a new screen, a scroll, a full-screen video), so no spot can be set aside.
+    static func changeRects(_ before: Data?, _ after: Data?, ignore: [CGPoint], busy: [CGRect]) -> [CGRect]? {
+        guard let before, let after, let a = image(before), let b = image(after), a.width == b.width,
+              a.height == b.height else { return nil }
+        let w = a.width / 2, h = a.height / 2, pad = 0.02 * Double(w)
+        let found = patches(hits(gray(a, w, h), gray(b, w, h), kept(ignore, busy: busy), quiet: []), w, h)
+            .filter { !$0.isPointer(w) }
+        let rects = found.map {
+            CGRect(x: (Double($0.x0) - pad) / Double(w), y: (Double($0.y0) - pad) / Double(h),
+                   width: (Double($0.w) + 2 * pad) / Double(w), height: (Double($0.h) + 2 * pad) / Double(h))
+        }
+        return rects.reduce(0) { $0 + $1.width * $1.height } > 0.2 ? nil : rects
+    }
+
     /// How far the content moved up from `before` to `after` (fraction of the height; negative = down) when one
     /// vertical shift explains the change far better than none: a scroll. nil for a still screen or a new one.
     static func scroll(_ before: Data?, _ after: Data?) -> Double? {
@@ -166,9 +200,10 @@ enum Vision {
         return Double(best.0) / Double(h)
     }
 
-    static func changed(_ before: Data?, _ after: Data?, at p: CGPoint, ignore: [CGPoint] = []) -> Bool {
-        guard let before, let after, let a = image(before), let b = image(after) else { return true }
-        if a.width != b.width || a.height != b.height { return true }
+    /// `unknown`: the answer when the frames cannot be compared (missing, undecodable, another size).
+    static func changed(_ before: Data?, _ after: Data?, at p: CGPoint, ignore: [CGPoint] = [], unknown: Bool = true) -> Bool {
+        guard let before, let after, let a = image(before), let b = image(after) else { return unknown }
+        if a.width != b.width || a.height != b.height { return unknown }
         let w = a.width / 2, h = a.height / 2, fa = gray(a, w, h), fb = gray(b, w, h), counts = kept(ignore)
         let x0 = max(0, Int((p.x - 0.06) * Double(w))), x1 = min(w - 1, Int((p.x + 0.06) * Double(w)))
         let y0 = max(0, Int((p.y - 0.02) * Double(h))), y1 = min(h - 1, Int((p.y + 0.02) * Double(h)))
@@ -207,9 +242,34 @@ enum Vision {
     /// True when two frames show the same screen, loosely: size-independent (a reference from another decode or
     /// an imported intent), the status bar and small things (pointer, badges, the clock) ignored.
     static func similar(_ a: Data?, _ b: Data?) -> Bool {
-        guard let a, let b, let ia = image(a), let ib = image(b) else { return false }
-        let w = 36, h = 78, top = Int(topMask * Double(h)) + 1
-        let ga = gray(ia, w, h), gb = gray(ib, w, h)
+        guard let a, let b, let ga = thumb(a), let gb = thumb(b) else { return false }
+        return similar(ga, gb)
+    }
+
+    /// The screen's content is all black: the app in front hides it from Screen Mirroring (a protected view, a DRM
+    /// video), or it is a black page. Between 8% and 92% of the height (the status bar and the Home indicator may
+    /// still be drawn), at least 99% of the thumbnail is under `blackLevel`: the pointer's gray disc may stay.
+    static func black(_ jpeg: Data?) -> Bool {
+        guard let jpeg, let g = thumb(jpeg) else { return false }
+        return black(g)
+    }
+
+    static let blackLevel: UInt8 = 8
+
+    static func black(_ g: Gray) -> Bool {
+        let from = g.h * 8 / 100 * g.w, to = g.h * 92 / 100 * g.w
+        guard to > from else { return false }
+        let dark = g.px[from..<to].reduce(0) { $0 + ($1 < blackLevel ? 1 : 0) }
+        return Double(dark) >= 0.99 * Double(to - from)
+    }
+
+    /// The 36 x 78 gray thumbnail `similar` compares.
+    static func thumb(_ jpeg: Data) -> Gray? { image(jpeg).map { gray($0, 36, 78) } }
+
+    /// `similar` on two thumbnails.
+    static func similar(_ ga: Gray, _ gb: Gray) -> Bool {
+        let w = ga.w, h = ga.h, top = Int(topMask * Double(h)) + 1
+        guard gb.w == w, gb.h == h else { return false }
         var total = 0, big = 0
         for i in (top * w)..<(w * h) {
             let d = abs(Int(ga.px[i]) - Int(gb.px[i]))
@@ -231,12 +291,35 @@ enum Vision {
     /// `quiet`: spots (fractions) that moved by themselves just before (`motion`); never the pointer.
     static func pointer(_ before: Data, _ after: Data, near: CGPoint, shift: Double,
                         reach: CGPoint = CGPoint(x: 0.12, y: 0.08), quiet: [CGRect] = []) -> CGPoint? {
+        guard let (a, b) = pointerFrames(before, after) else { return nil }
+        return pointer(a, b, near: near, shift: shift, reach: reach, quiet: quiet)
+    }
+
+    /// Both frames decoded and grayed once, for several searches (near the target, then the whole screen): each
+    /// search decoded both JPEGs again, 4 decodes per missed pointer, 8 s in the background (2026-11-26).
+    static func pointerFrames(_ before: Data, _ after: Data) -> (Gray, Gray)? {
         guard let ia = image(before), let ib = image(after), ia.width == ib.width, ia.height == ib.height else {
             return nil
         }
         // at most `pointerWidth` wide: an iPad's 1200 px frame took 4.4 s per aim at full size (Debug, 2026-10-29)
         let w = min(ia.width, pointerWidth), h = w == ia.width ? ia.height : max(1, ia.height * w / ia.width)
-        let a = gray(ia, w, h), b = gray(ib, w, h)
+        return (gray(ia, w, h), gray(ib, w, h))
+    }
+
+    /// Gray levels a pixel must change by to be the pointer. iOS draws the pointer as a gray disc: on a white or
+    /// colored page it changes pixels by far more than `strong`, on a black one by less (gray 28 on gray 1, the Clock
+    /// and Calculator apps on our test phone), so a search that finds nothing looks again for that `faint` disc.
+    static let strong = 30, faint = 12
+
+    static func pointer(_ a: Gray, _ b: Gray, near: CGPoint, shift: Double,
+                        reach: CGPoint = CGPoint(x: 0.12, y: 0.08), quiet: [CGRect] = []) -> CGPoint? {
+        pointer(a, b, near: near, shift: shift, reach: reach, quiet: quiet, over: strong)
+            ?? pointer(a, b, near: near, shift: shift, reach: reach, quiet: quiet, over: faint)
+    }
+
+    private static func pointer(_ a: Gray, _ b: Gray, near: CGPoint, shift: Double, reach: CGPoint, quiet: [CGRect],
+                                over threshold: Int) -> CGPoint? {
+        let w = a.w, h = a.h
         let nx = Double(near.x), ny = Double(near.y), rx = Double(reach.x), ry = Double(reach.y)
         let left = max(0, Int((nx - rx) * Double(w)))
         let top = max(Int(0.05 * Double(h)), Int((ny - ry) * Double(h)))  // skip the status bar
@@ -246,7 +329,7 @@ enum Vision {
                                        height: $0.height * Double(h)) }
         var hits: [(Int, Int)] = []
         for y in top..<bottom {
-            for x in left..<right where abs(Int(a.px[y * w + x]) - Int(b.px[y * w + x])) > 30
+            for x in left..<right where abs(Int(a.px[y * w + x]) - Int(b.px[y * w + x])) > threshold
                 && !still.contains(where: { $0.contains(CGPoint(x: x, y: y)) }) {
                 hits.append((x - left, y - top))
             }

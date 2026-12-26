@@ -15,7 +15,7 @@ struct ModelSettingsView: View {
             if Trial.available {
                 DecidersPanel(settings: settings, inForm: true)
             } else {
-                Section {
+                HeaderSection {
                     ProviderFields(settings: settings)
                 } header: {
                     Text("Model Provider")
@@ -46,10 +46,11 @@ struct ModelSettingsView: View {
                     Text(verbatim: error).font(.footnote).foregroundStyle(Palette.stop)
                 }
             }
-            Section {
+            HeaderSection {
                 DisclosureGroup("Advanced", isExpanded: $advanced) {
                     let same = String(localized: "Same as Model")
-                    ModelPicker(settings: settings, title: "Planner model", selection: $settings.plannerModel, automatic: same)
+                    ModelPicker(settings: settings, title: "Planner model", selection: $settings.plannerModel, automatic: same,
+                                forPlanner: true)
                     ModelPicker(settings: settings, title: "Actor model", selection: $settings.actorModel, automatic: same)
                     Picker("Token parameter", selection: $settings.tokenParam) {
                         ForEach(["auto"] + LLMClient.tokenParams, id: \.self) { Text(verbatim: $0) }
@@ -73,7 +74,9 @@ struct ModelSettingsView: View {
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .navigationTitle("Model")
+        .decidersSheetHost(settings: settings)  // Jev's and the model's sheets, from the Form (not from their row)
         .navigationBarTitleDisplayMode(.inline)
+        .chatGPTSignInHost(enabled: !Trial.available)  // with the free line, ModelFieldsSheet hosts it
 
     }
 }

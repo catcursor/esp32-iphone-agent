@@ -29,8 +29,16 @@ import Foundation
     private var freshUntil: Date?   // the stale date of the last update
     private var staleSeen: Date?    // when an update found the previous one already stale
     private var stuckTapAt: Date?   // the user opened the app from a stale activity
+    /// The same states for a board with a screen (StopWatchUI), with or without a Live Activity; nil: off.
+    var onBoard: ((State?) -> Void)?
+    private var boardLast: State?   // the run's state when there is no Live Activity to keep it in `last`
+    private var boardOnly: State? { activity == nil ? boardLast : nil }
 
     init() {
+        guard ActivityKitSupport.available else {
+            DebugLog.write("Live Activity: off (no ActivityKit, or a Mac)")
+            return
+        }
         // A run that ended with its process (killed, crashed) left its activity behind: it would go stale and
         // offer "tap to continue" for a run that is gone. Finished ones (kept for the review) stay.
         Task { [weak self] in
@@ -50,7 +58,6 @@ import Foundation
                since: Date = Date()) {
         end(nil)
         stuckTapAt = nil
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return DebugLog.write("Live Activity: disabled in Settings") }
         let line: String, status: IslandStatus
         switch phase {
         case .countdown: (line, status) = (String(localized: "Recording starts after the countdown."), .getReady)
@@ -60,6 +67,9 @@ import Foundation
         var state = State(mood: phase == .running || phase == .help ? .thinking : .listening, step: 0, limit: limit,
                           line: line, phase: phase, since: since)
         apply(status, to: &state)
+        toBoard(state)
+        guard ActivityKitSupport.available else { return }
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return DebugLog.write("Live Activity: disabled in Settings") }
         do {
             activity = try Activity.request(attributes: AgentActivityAttributes(task: task, runID: runID, name: Settings.storedAgentName),
                                             content: .init(state: state, staleDate: markSent(state), relevanceScore: Self.relevance))
@@ -69,6 +79,14 @@ import Foundation
             refilled = now()
             startKeepAlive()
             DebugLog.write("Live Activity: started (\(phase.rawValue)) run \(runID)")
+            // The last run's "Done · tap to review" stays up to 15 min after it ends: with a new run it sat on the
+            // Lock Screen over this one while this one waited for a confirm (13 Pro, 2026-11-30). Gone now.
+            let current = activity?.id
+            Task {
+                for old in Activity<AgentActivityAttributes>.activities where old.id != current && old.content.state.finished {
+                    await old.end(nil, dismissalPolicy: .immediate)
+                }
+            }
             if status.waits { startDarting() }
         } catch {
             activity = nil
@@ -103,13 +121,14 @@ import Foundation
             (self.activity, last, sent) = (nil, nil, nil)  // ended by iOS (8 hours) or swiped away
         }
         let state = Self.standbyState(picks)
+        if activity == nil || isStandby { toBoard(state) }
         if let activity {
             guard isStandby, last != state else { return }  // a run's activity: leave it to the run
             (last, sent) = (state, state)
             Task { await activity.update(.init(state: state, staleDate: nil, relevanceScore: Self.standbyRelevance)) }
             return
         }
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        guard ActivityKitSupport.available, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         do {
             activity = try Activity.request(attributes: AgentActivityAttributes(task: "", runID: AgentActivityAttributes.standbyID,
                                                                                 name: Settings.storedAgentName),
@@ -127,7 +146,7 @@ import Foundation
     /// `count`: the task's own done / total (Notebook.count), when the agent gave a total.
     func update(mood: Mood, step: Int, line: String, phase: AgentActivityAttributes.Phase? = nil, status: IslandStatus? = nil,
                 since: Date? = nil, count: (done: Int, total: Int)? = nil) {
-        guard var state = last else { return }
+        guard var state = last ?? boardOnly else { return }
         state.mood = mood
         state.step = step
         if let count { (state.done, state.total) = (count.done, count.total) }
@@ -140,7 +159,7 @@ import Foundation
 
     /// What the character is doing now: looking / thinking (the eyes dart) or a gesture (the eyes go to its target).
     func show(_ status: IslandStatus, mood: Mood? = nil) {
-        guard var state = last, !state.finished else { return }
+        guard var state = last ?? boardOnly, !state.finished else { return }
         apply(status, to: &state)
         if let mood { state.mood = mood }
         push(state)
@@ -154,6 +173,7 @@ import Foundation
         recentEndTask?.cancel()  // a previous run still asking: ended now
         stopUpdates()
         stuckTapAt = nil
+        endBoard(outcome)
         guard let activity else { return }
         var state = last ?? State(mood: .idle, step: 0, limit: 0, line: "")
         if let outcome {
@@ -203,6 +223,7 @@ import Foundation
 
     /// A deleted run must also disappear from the Lock Screen, including its retained finished activity.
     func dismiss(runID: String) {
+        guard ActivityKitSupport.available else { return }
         var matches = Activity<AgentActivityAttributes>.activities.filter { $0.attributes.runID == runID }
         if let activity, activity.attributes.runID == runID {
             matches.append(activity)
@@ -270,7 +291,21 @@ import Foundation
     // MARK: - rate limit
 
     /// Sends now if a token is left, else once one refills (the newest state wins).
+    private func toBoard(_ state: State) {
+        boardLast = state
+        onBoard?(state)
+    }
+
+    /// A finished run stays on the board's screen (until standby or the next run); without an outcome it goes off.
+    private func endBoard(_ outcome: (mood: Mood, line: String)?) {
+        defer { boardLast = nil }
+        guard let outcome, var state = last ?? boardLast else { return onBoard?(nil) ?? () }
+        (state.mood, state.line, state.finished) = (outcome.mood, outcome.line, true)
+        onBoard?(state)
+    }
+
     private func push(_ state: State) {
+        toBoard(state)
         guard activity != nil, state != last || state != sent else { return }
         last = state
         guard flush == nil else { return }  // a send is already scheduled; it picks up `last`

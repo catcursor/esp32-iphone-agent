@@ -4,7 +4,8 @@ import UIKit
 /// Anonymous usage stats, sent only after the user turns them on (first-launch sheet or Settings › Privacy;
 /// off by default). A fixed list of events goes to PostHog: setup steps, board, mirroring and calibration,
 /// run start and end with step count and duration (a start that failed: the startup step and a fixed error kind,
-/// StartupFailure), the model provider, and per model request its timing,
+/// StartupFailure), the model provider, the board's input (ble/usb), firmware and model, per run counts of typing
+/// fallbacks and video trouble (TypeStats, VideoHealth), and per model request its timing,
 /// token counts and error kind. Never the task, screenshots,
 /// model replies, keys or addresses; no location, no person profiles. No SDK: events are batched and
 /// POSTed to PostHog's capture API. Builds without IA_POSTHOG_KEY (e.g. built from source) send nothing.
@@ -153,4 +154,51 @@ enum DeviceInfo {
         uname(&info)
         return withUnsafeBytes(of: &info.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
     }()
+}
+
+/// A run's typing trouble for run_ended: counts only, never the text.
+struct TypeStats: Equatable {
+    var spacesRetyped = 0  // a Latin type's spaces were missing and the one retype brought them (SpaceCheck)
+    var spacesEaten = 0  // still missing after it: the user was asked to turn Full Keyboard Access off
+
+    var props: [String: Any] { ["spaces_retyped": spacesRetyped, "spaces_eaten": spacesEaten] }
+}
+
+/// A run's video trouble for run_ended: the board's GOP filling up (fz), the user asked to (re)start mirroring,
+/// and decode errors (a lost decoder session among them) since the run started.
+struct VideoHealth: Equatable {
+    var frozen = 0
+    var mirrorAsked = 0
+    var decodeErrorsBefore = 0, backgroundDecodeErrorsBefore = 0
+
+    init() {}
+    @MainActor init(_ metrics: Metrics) {
+        (decodeErrorsBefore, backgroundDecodeErrorsBefore) = (metrics.decodeErrors, metrics.backgroundDecodeErrors)
+    }
+
+    func props(decodeErrors: Int, backgroundDecodeErrors: Int) -> [String: Any] {
+        ["video_frozen": frozen, "mirror_reconnect_asked": mirrorAsked,
+         "decode_errors": max(0, decodeErrors - decodeErrorsBefore),
+         "decode_errors_bg": max(0, backgroundDecodeErrors - backgroundDecodeErrorsBefore)]
+    }
+}
+
+extension BoardStatus {
+    /// The board on run events: input transport, firmware and model; no addresses or names.
+    static func analytics(_ s: BoardStatus?) -> [String: Any] {
+        guard let s else { return ["hid": "none"] }
+        return ["hid": s.bleInput ? "ble" : "usb", "dual_hid": s.hidm != nil,
+                "fw": s.fw?.plain ?? "unknown", "board": s.board ?? "stock"]
+    }
+}
+
+extension AppModel {
+    /// Board, typing and video counts merged into both run_ended events.
+    var runHealthProps: [String: Any] {
+        BoardStatus.analytics(board.status)
+            .merging(agent.typeStats.props) { $1 }
+            .merging(videoHealth.props(decodeErrors: metrics.decodeErrors,
+                                       backgroundDecodeErrors: metrics.backgroundDecodeErrors)) { $1 }
+            .merging(["mirror_hint_shown": mirrorHintShown]) { $1 }
+    }
 }

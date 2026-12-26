@@ -5,6 +5,9 @@ import "github.com/onehumanbeing/esp32-iphone-agent/cli/internal/textloc"
 // Screenshot carries one encoded frame and the text found in those exact bytes.
 // SourceRect describes the area of the original frame represented by the image.
 type Screenshot struct {
+	Stale        bool           `json:"stale,omitempty"`
+	VideoAgeMS   int64          `json:"video_age_ms,omitempty"`
+	Warning      string         `json:"warning,omitempty"`
 	Format       string         `json:"format"`
 	Data         string         `json:"data,omitempty"`
 	Device       string         `json:"device,omitempty"`

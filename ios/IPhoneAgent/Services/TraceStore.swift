@@ -36,8 +36,17 @@ import Foundation
 
     static let videoDays = 3.0
 
+    /// Debug builds (the harness, development) never delete traces: the 300 MB budget deleted a whole night of test
+    /// runs before they were copied off for training (2026-11-27, Henry). Release/TestFlight/App Store still prune.
+    #if DEBUG
+    static var keepsAll = true
+    #else
+    static var keepsAll = false
+    #endif
+
     /// The video of runs older than `videoDays` goes; their steps and screenshots stay (Henry 2026-11-19).
     func pruneVideo(now: Date = Date()) {
+        guard !Self.keepsAll else { return }
         let fm = FileManager.default
         let runs = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         for run in runs where run != dir {
@@ -121,6 +130,39 @@ import Foundation
             sum += Int64(v?.totalFileAllocatedSize ?? v?.fileSize ?? 0)
         }
         return sum
+    }
+
+    /// Traces zipped with the debug log (secrets already redacted) and the app version, iOS version and phone
+    /// model beside them: people share traces.zip, never the log on its own (2026-11-19: a user's two runs that
+    /// never started came as steps.jsonl only, with no version and nothing to say why).
+    nonisolated static func zipForSharing(_ folder: URL, name: String = "traces.zip") throws -> URL {
+        let fm = FileManager.default
+        let stage = fm.temporaryDirectory.appendingPathComponent("share-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: stage) }
+        let root = stage.appendingPathComponent((name as NSString).deletingPathExtension)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        try fm.copyItem(at: folder, to: root.appendingPathComponent(folder.lastPathComponent))
+        let logs = DebugLog.url.deletingLastPathComponent()
+        for log in ["debug.1.log", "debug.log"] where fm.fileExists(atPath: logs.appendingPathComponent(log).path) {
+            try? fm.copyItem(at: logs.appendingPathComponent(log), to: root.appendingPathComponent(log))
+        }
+        try Data(about.utf8).write(to: root.appendingPathComponent("about.txt"))
+        return try zip(root, name: name)
+    }
+
+    /// App version and build, iOS version, phone model: one line each.
+    nonisolated static var about: String {
+        let info = Bundle.main.infoDictionary ?? [:]
+        var sys = utsname()
+        uname(&sys)
+        let model = withUnsafeBytes(of: &sys.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        return """
+            app \(info["CFBundleShortVersionString"] as? String ?? "?") (\(info["CFBundleVersion"] as? String ?? "?"))
+            iOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)
+            model \(model)
+
+            """
     }
 
     /// All traces zipped (via a coordinated read "for uploading"), for the share sheet.

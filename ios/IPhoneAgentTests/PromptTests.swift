@@ -15,7 +15,7 @@ final class PromptTests: XCTestCase {
     func testActionsTheParserKnowsAreDocumented() {
         for device in [Prompts.Device.phone, .pad] {
             for verb in ["tap X Y", "swipe X1", "path X1", "circle X Y R", "type TEXT", "key COMBO", "home | back | wait",
-                         "PLAN:", "done ANSWER", "fail REASON", "open APP", "confirm REASON", "read WHAT"] {
+                         "PLAN:", "done ANSWER", "fail REASON", "open APP", "confirm KIND REASON", "read WHAT"] {
                 XCTAssertTrue(Prompts.actor(for: device).contains(verb), "\(device): \(verb)")
             }
         }
@@ -39,9 +39,25 @@ final class PromptTests: XCTestCase {
         XCTAssertEqual(phone, files + Prompts.language)
         XCTAssertTrue(phone.hasPrefix("You operate an iPhone through a mouse pointer,"))
         XCTAssertTrue(phone.contains("Never tap the Dynamic Island"))
+        XCTAssertTrue(phone.contains("tap Open (打开). It asks only the first time"), "the scheme's open prompt")
         XCTAssertFalse(phone.contains("iPad"))
         XCTAssertFalse(phone.contains("<!--"))
         XCTAssertEqual(Prompts.reader(for: .phone), Prompts.load("reader"))
+    }
+
+    /// 2026-11-27: a small WeChat call banner over the top of the screen failed a healthy run. A banner is left alone
+    /// (wait or swipe it away, go on); a full-screen call is the user's, asked with confirm call, never answered or
+    /// declined by the agent, and that confirm waits for the user in every ask mode.
+    func testAnIncomingCallIsWaitedOutOrHandedToTheUser() {
+        let rules = Prompts.appRules
+        XCTAssertFalse(rules.contains("When an incoming call or FaceTime screen appears, never answer, decline or end it: give fail"))
+        XCTAssertTrue(rules.contains("never tap it or its buttons and tap nothing under it while it shows"))
+        XCTAssertTrue(rules.contains("swipe it up from its middle to dismiss it, then go on with the goal"))
+        XCTAssertTrue(rules.contains("never answer, decline or end it; give \"confirm call "))
+        let ask = "call an incoming call is on screen: please answer or decline it yourself"
+        XCTAssertTrue(rules.contains(ask))
+        XCTAssertEqual(AskMode.kind(ask), .call)
+        for mode in AskMode.allCases { XCTAssertTrue(mode.asks(ask), "\(mode)") }
     }
 
     /// An iPad gets the same text with "iPhone" read as "iPad", without the iPhone-only passages, and its own rules

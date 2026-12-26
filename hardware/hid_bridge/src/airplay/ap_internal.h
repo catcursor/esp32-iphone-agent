@@ -21,7 +21,13 @@
 #define AP_VERSION "220.68"
 #define AP_PI "2e388006-13ba-4041-9a67-25dd4a43d536"
 // features bits as UxPlay sets them: mirroring, FairPlay auth, legacy pairing (bit 27) ...
+#ifdef NO_AIRPLAY_AUDIO
+// Clear SupportsAudio (bit 9), AudioRedundant (bit 10), and AudioFormats 0..3 (bits 18..21)
+// so iOS treats the receiver as video-mirroring-only and keeps audio on the phone.
+#define AP_FEATURES (0x5A7FFEE6ull & ~0x3C0600ull)
+#else
 #define AP_FEATURES 0x5A7FFEE6ull
+#endif
 
 extern airplay_cfg ap_cfg;
 extern uint8_t ap_pk[32];  // Ed25519 public key
@@ -97,6 +103,7 @@ typedef struct {
   bool have_aes;
   uint8_t eiv[16];     // SETUP eiv: the audio stream's AES-CBC IV
   uint16_t timing_rport;
+  char model[24];      // the sender's hardware model from SETUP, e.g. "iPad15,3" (letters, digits, commas only)
 } ap_conn;
 
 uint16_t ap_events_open(ap_conn *c);

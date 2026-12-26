@@ -4,6 +4,7 @@
 #include <esp_ota_ops.h>
 #include <esp_heap_caps.h>
 #include <memory>
+#include "ota_image.h"
 #include "lwip/sockets.h"
 #include "wifi_video.h"
 #include "logbuf.h"
@@ -14,7 +15,13 @@
 const uint16_t PORT = 7300;
 const int IDLE_MS = 5000;  // no bytes for this long: the app is gone
 
-static volatile bool busy;
+static volatile bool busy, listening;  // listening: the on-demand listener runs (ota_open)
+
+#ifdef M5_STOPWATCH
+static bool imageFits(const uint8_t *p, size_t n) { return stopwatch_ota_app(p, n); }
+#else
+static bool imageFits(const uint8_t *p, size_t n) { return usb_ota_app(p, n); }
+#endif
 
 // Keep the image until it proves itself (see ota_confirm); the core would mark it good at boot otherwise.
 // extern "C": the core's weak default is C, and a C++ definition (mangled) silently didn't replace it, so a
@@ -76,6 +83,7 @@ static void session(int c) {
     if (wv_token() != tok) return fail(c, "wrong token");
     if (strlen(md5) != 32) return fail(c, "bad md5");
   }
+  if (size < USB_APP_PREFIX_SIZE) return fail(c, "short image");
   // Only firmware uploads need a receive buffer. Ordinary AirPlay/camera traffic
   // otherwise has to compete with 4 KiB of permanently reserved internal RAM.
   constexpr size_t blockSize = 4096;
@@ -91,7 +99,20 @@ static void session(int c) {
   busy = true;
   reply(c, "ok\n");
   board_log("ota: receiving %lu bytes", size);
-  for (size_t got = 0; got < size;) {
+  // Check the chip, flash layout and input transport before writing to the OTA slot.
+  uint8_t header[USB_APP_PREFIX_SIZE];
+  size_t got = 0;
+  while (got < sizeof header) {
+    int n = recv(c, header + got, sizeof header - got, 0);
+    if (n <= 0) { busy = false; return fail(c, "connection lost"); }
+    got += n;
+  }
+  if (!imageFits(header, got)) { busy = false; return fail(c, "wrong board image"); }
+  if (Update.write(header, sizeof header) != sizeof header) {
+    busy = false; return fail(c, Update.errorString());
+  }
+  if (signedImage) mbedtls_sha256_update(&hash, header, sizeof header);
+  while (got < size) {
     int n = recv(c, buf.get(), size - got < blockSize ? size - got : blockSize, 0);
     if (n <= 0) { busy = false; return fail(c, "connection lost"); }
     if (Update.write(buf.get(), n) != (size_t)n) { busy = false; return fail(c, Update.errorString()); }
@@ -113,7 +134,8 @@ static void session(int c) {
   ESP.restart();
 }
 
-static void otaTask(void *) {
+static void otaTask(void *arg) {
+  bool once = arg != nullptr;  // ota_open: until OTA_OPEN_MS pass without a session
   int srv = socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in addr = {};
   addr.sin_family = AF_INET;
@@ -123,15 +145,47 @@ static void otaTask(void *) {
   setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   if (srv < 0 || bind(srv, (sockaddr *)&addr, sizeof addr) < 0 || listen(srv, 1) < 0) {
     board_log("ota: listen failed");
+    if (srv >= 0) close(srv);
+    listening = false;
     vTaskDelete(NULL);
   }
+  if (once) {
+    timeval tv = {1, 0};  // accept() wakes each second to look at the time
+    setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  }
+  uint32_t until = millis() + OTA_OPEN_MS;
   for (;;) {
     int c = accept(srv, NULL, NULL);
-    if (c < 0) continue;
+    if (c < 0) {
+      if (once && (int32_t)(millis() - until) >= 0) break;
+      continue;
+    }
     session(c);
     busy = false;
     close(c);
+    until = millis() + OTA_OPEN_MS;
   }
+  close(srv);
+  board_log("ota: listener closed (%u s without an update)", (unsigned)(OTA_OPEN_MS / 1000));
+  listening = false;
+  vTaskDelete(NULL);
+}
+
+const char *ota_open() {
+  if (listening) return "";
+  size_t heap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+  if (heap < OTA_HEAP_MIN) {
+    board_log("ota: not started, internal heap %u < %u", (unsigned)heap, (unsigned)OTA_HEAP_MIN);
+    return "low memory, try again";
+  }
+  listening = true;
+  if (xTaskCreatePinnedToCore(otaTask, "ota", 6144, (void *)1, 2, NULL, 1) != pdPASS) {
+    listening = false;
+    return "no task";
+  }
+  board_log("ota: listening on %u for %u s (internal heap %u -> %u)", PORT, (unsigned)(OTA_OPEN_MS / 1000),
+            (unsigned)heap, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+  return "";
 }
 
 static const char *stateName(esp_ota_img_states_t s) {
@@ -145,13 +199,18 @@ static const char *stateName(esp_ota_img_states_t s) {
   }
 }
 
-bool ota_begin() {
+void ota_log_slots() {
   const esp_partition_t *run = esp_ota_get_running_partition(), *other = esp_ota_get_next_update_partition(NULL);
   esp_ota_img_states_t a = ESP_OTA_IMG_UNDEFINED, b = ESP_OTA_IMG_UNDEFINED;
   esp_ota_get_state_partition(run, &a);
   if (other) esp_ota_get_state_partition(other, &b);
   board_log("ota: running %s (%s), other %s (%s)", run->label, stateName(a), other ? other->label : "-", stateName(b));
-  return xTaskCreatePinnedToCore(otaTask, "ota", 6144, NULL, 2, NULL, 1) == pdPASS; }
+}
+
+bool ota_begin() {
+  ota_log_slots();
+  return xTaskCreatePinnedToCore(otaTask, "ota", 6144, NULL, 2, NULL, 1) == pdPASS;
+}
 
 bool ota_busy() { return busy; }
 

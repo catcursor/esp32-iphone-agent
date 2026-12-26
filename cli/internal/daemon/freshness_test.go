@@ -40,7 +40,7 @@ func TestReplayedVideoMustCatchUpToBoardWatermark(t *testing.T) {
 	// The decoder has already caught up with this computer's most recent AU,
 	// but the board has captured almost seven more minutes of the phone.
 	c.latestVideoTS = 180000
-	c.onFrame(video.Frame{Img: img, TS: 180000})
+	c.testFrame(video.Frame{Img: img, TS: 180000})
 	f, err := c.awaitCurrentFrame(t.Context(), time.Millisecond)
 	state := f.freshness(c)
 	if err != nil || state.Status != "unconfirmed" || state.LagMS != 419900 {
@@ -70,7 +70,7 @@ func TestVerificationWaitsWithoutMovingOnBoardReplay(t *testing.T) {
 	c.mu.Unlock()
 	img := image.NewRGBA(image.Rect(0, 0, 100, 150))
 	c.onStatus([]byte(`{"ap":"streaming","up":600000,"vage":0}`))
-	c.onFrame(video.Frame{Img: img, TS: 180000})
+	c.testFrame(video.Frame{Img: img, TS: 180000})
 	before := len(b.Commands)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
@@ -86,7 +86,7 @@ func TestMirrorRequiresPostInputTimestampForLocator(t *testing.T) {
 	offset := time.Now().Add(-time.Minute).UnixMilli()
 	c.offset = &offset
 	img := image.NewRGBA(image.Rect(0, 0, 100, 150))
-	c.onFrame(video.Frame{Img: img, TS: 20})
+	c.testFrame(video.Frame{Img: img, TS: 20})
 	// A still, untouched screen remains valid indefinitely.
 	before, err := s.currentFrame(t.Context(), c)
 	if err != nil || before.freshness(c).Status != "current" {
@@ -101,12 +101,12 @@ func TestMirrorRequiresPostInputTimestampForLocator(t *testing.T) {
 	}
 	// Repeated reads do not consume the pending input. A decoder receipt
 	// timestamp cannot prove when the board captured an untagged replay.
-	c.onFrame(video.Frame{Img: img})
+	c.testFrame(video.Frame{Img: img})
 	unknown, err := s.currentFrame(t.Context(), c)
 	if err != nil || unknown.Image == nil || unknown.freshness(c).Status != "unconfirmed" {
 		t.Fatalf("show the still image with unconfirmed freshness: %v", err)
 	}
-	c.onFrame(video.Frame{Img: img, TS: 40})
+	c.testFrame(video.Frame{Img: img, TS: 40})
 	confirmed, err := s.currentFrame(t.Context(), c)
 	if err != nil || confirmed.freshness(c).Status != "current" || before.freshness(c).Status != "unconfirmed" {
 		t.Fatalf("confirmation must apply only to the newer frame: %v", err)
@@ -119,7 +119,7 @@ func TestLateBoardClockRedatesReplayedFrame(t *testing.T) {
 	c.status["ap"] = "streaming"
 	c.learnClock(now, 20) // an old keyframe was the first thing delivered on reconnect
 	img := image.NewRGBA(image.Rect(0, 0, 40, 40))
-	c.onFrame(video.Frame{Img: img, TS: 20})
+	c.testFrame(video.Frame{Img: img, TS: 20})
 	f := mirroredFrame{Image: img, boardTS: 20}
 	c.noteInput("click", now.Add(-time.Second))
 	if f.freshness(c).Status != "unconfirmed" {

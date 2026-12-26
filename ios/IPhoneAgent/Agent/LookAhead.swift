@@ -6,6 +6,9 @@ import Foundation
 /// the one before (up to four ran at once), and 14 of 21 looks sent a newer frame than the prepared one, so the
 /// tree was built again while the look waited. Now: a new frame cancels the old work, a look sends the prepared
 /// frame when the screen has not changed since (AgentLoop.ask), and waits for its tree at most `treeWait`.
+/// 2026-11-29 (Henry): the tree never holds a look. `treeWait` is 0: a look takes the tree only when it is already
+/// built; otherwise it goes at once and the tree keeps building alongside the model call, for the tap checks
+/// (`tree(for:within:)`, AgentLoop.lookLines) and the element report.
 @MainActor final class FramePrep {
     struct Ready {
         var token: Int
@@ -16,12 +19,25 @@ import Foundation
         var treeLate = false  // not built within treeWait: the look went without it
     }
 
-    /// The longest a look waits for the tree of its frame (initial estimate; tuned from the `tree late` log lines).
-    static let treeWait = 1.2
+    /// The longest a look waits for the tree of its frame: 0, none (it took 0.8-2.9 s in real runs, 5 s and more
+    /// on old phones). Tests on a slow simulator set AgentLoop.treeWait to wait.
+    static let treeWait = 0.0
+    /// The longest a tap check waits for the look's tree still being built, before reading the screen itself.
+    /// Normal 0.8-2.9 s, an iPhone X up to 7 s.
+    static let lateTreeWait = 10.0
+    /// A tree still this far behind the model's reply counts as late (the old look wait, 1.2 s, now after the reply).
+    static let behind = 1.2
+    static let lateLimit = 2  // trees late (or slow) in a row: AgentLoop.treesLate / slowTrees
+    /// A tree that took longer than this to build is a slow phone's (an iPhone X: 3.4-7 s; a 13 Pro ~2 s).
+    static let slowTree = 3.0
+    /// How long the element report waits for a look's tree in the background (it never holds the run).
+    static let reportTreeWait = 10.0
 
     private var imageTask: Task<(Data, Double), Never>?
     private var treeTask: Task<(UITree?, Double), Never>?
     private var token: Int?
+    /// The tree of `token` once built (a look with `treeWait` 0 takes it only from here).
+    private var built: (token: Int, tree: UITree?, ms: Double)?
     /// The frame being prepared (or prepared): a look may send it instead of a newer copy of the same screen.
     private(set) var frame: Data?
 
@@ -39,19 +55,21 @@ import Foundation
         if token == self.token, treeTask != nil || !wantTree { return }
         imageTask?.cancel()
         treeTask?.cancel()
-        (self.token, frame) = (token, jpeg)
+        (self.token, frame, built) = (token, jpeg, nil)
         let image = Task.detached(priority: .userInitiated) { () -> (Data, Double) in
             let started = now()
             let data = ModelImage.forModel(jpeg)
             return (data, (now() - started) * 1000)
         }
         imageTask = image
-        treeTask = wantTree ? Task.detached(priority: .userInitiated) { () -> (UITree?, Double) in
+        treeTask = wantTree ? Task.detached(priority: .userInitiated) { [weak self] () -> (UITree?, Double) in
             let (data, _) = await image.value
             guard !Task.isCancelled else { return (nil, 0) }
             let started = now()
             let tree = await UITree.build(jpeg: data)
-            return (Task.isCancelled ? nil : tree, (now() - started) * 1000)
+            let result = (Task.isCancelled ? nil : tree, (now() - started) * 1000)
+            await self?.keep(token, result.0, result.1)
+            return result
         } : nil
     }
 
@@ -64,6 +82,10 @@ import Foundation
         var ready = Ready(token: token, image: image, tree: nil, imageMs: imageMs, treeMs: 0)
         guard wantTree, let treeTask else { return ready }
         let waited = now()
+        if treeWait <= 0 {
+            if let built, built.token == token { (ready.tree, ready.treeMs) = (built.tree, built.ms) } else { ready.treeLate = true }
+            return ready
+        }
         if let (tree, ms) = await Self.value(of: treeTask, within: treeWait) {
             (ready.tree, ready.treeMs) = (tree, ms)
         } else {
@@ -71,6 +93,26 @@ import Foundation
             ready.treeMs = (now() - waited) * 1000
         }
         return ready
+    }
+
+    /// The tree of `jpeg` that came too late for its look but went on building: by the tap checks (after the model
+    /// answered) it is usually there. nil when it is another frame, was never started, or is still not built in `wait`.
+    func lateTree(for jpeg: Data, within wait: Double) async -> UITree? {
+        guard Self.token(for: jpeg) == token, let treeTask else { return nil }
+        return await Self.value(of: treeTask, within: wait)?.0
+    }
+
+    private func keep(_ token: Int, _ tree: UITree?, _ ms: Double) {
+        if token == self.token { built = (token, tree, ms) }
+    }
+
+    /// The tree of `jpeg` when it is the frame being prepared: built, or waited for at most `seconds`; nil otherwise.
+    func tree(for jpeg: Data, within seconds: Double) async -> UITree? {
+        let token = Self.token(for: jpeg)
+        guard token == self.token else { return nil }
+        if let built, built.token == token { return built.tree }
+        guard let treeTask else { return nil }
+        return await Self.value(of: treeTask, within: seconds)?.0
     }
 
     /// `task`'s value, or nil when it is not there within `seconds` (the task itself goes on).
@@ -95,8 +137,8 @@ extension AgentLoop {
     /// The actor's user prompt, without taking queued steering. Speculative and the real look must match.
     func actorUserPrompt() -> String {
         let hidden: Set<String> = ["t", "plan", "plan_zh", "think_s", "act_s", "shot", "thought", "thought_zh", "changed",
-                                   "replay", "jev", "planner", "landed", "opened", "typed", "again", "demo", "sure", "cached",
-                                   "timing", "repaired", "stale", "recorded"]
+                                   "replay", "jev", "planner", "landed", "opened", "typed", "again", "slide", "demo", "sure", "cached",
+                                   "timing", "repaired", "stale", "recorded", "still", "noframe", HeldDone.field]
         let history = steps.suffix(8).filter {
             $0["plan"] == nil && $0["action"]?.str != Self.steerAction && $0["action"]?.str != Self.checkpointAction
         }.map { s -> String in
@@ -108,13 +150,19 @@ extension AgentLoop {
         let collected = (notebook.isEmpty ? "" : "\n\n" + notebook.summary())  // looked-up text and files show without notes too
             + (lookedUp.isEmpty ? "" : "\n\nLooked up:\n" + lookedUp.suffix(3).joined(separator: "\n\n"))
             + (fileView.map { "\n\nYour files:\n" + $0 } ?? "")
+            + (autoResult.map { "\n\n" + Collect.saved($0.path, items: notebook.items.count) + "." } ?? "")  // not cut like a history line
         let guide = guided.map { "\n\nGuide for \($0.names.joined(separator: " / ")):\n" + ($0.text ?? "") }.joined()
         let sound = heard?() ?? ""
         return "Goal: \(task)\(steeredSection)\(guide)\n\nPlan:\n\(plan.isEmpty ? "(none yet: write one)" : plan)\n\nRecent actions:\n"
             + (history.isEmpty ? "(none)" : history) + pinned + collected + (sound.isEmpty ? "" : "\n\n" + sound)
-            + (steps.last?["stale"] == .bool(true) ? Self.staleNote : "")  // iPad only: no frame after the last action
+            // no frame after the last action (an iPad's held frames, or a stalled stream: confirmStill)
+            // a black screen the user chose to go on over: not a stall, so no "prefer wait" (ProtectedScreen)
+            + (protectedAsked ? ProtectedScreen.note
+               : steps.last?["stale"] == .bool(true) || steps.last?["noframe"] == .bool(true) ? Self.staleNote : "")
             + (handedBack ? HandBack.note(saved: savedInRunFolder()) : "")
             + recordHint
+            + StillRepeat.hint(steps)
+            + HeldDone.hint(steps)  // the held done's answer, in full (a history line is cut at 300)
             + "\n\n" + Self.replyFormat
     }
 
@@ -140,15 +188,55 @@ extension AgentLoop {
     /// Shorter quiet window before a speculative look. Initial estimates, under the normal settle.
     static let earlyQuiet = 0.25, earlyLeast = 0.15
 
-    var canSpeculate: Bool {
-        speculate && !inventory.needed && FrameMode.current != .snap && !StepWaits.moving && !roundDroppedByPause
-            && !JevGate.hold && steering.isEmpty && !connectionChanged(since: acceptedLookLinks)
-            && (checkpointModel == nil || checkpoints.reason(steps) == nil)
+    var canSpeculate: Bool { speculateBlocker == nil }
+
+    /// Why no look-ahead starts this round (nil: it may). Logged per round: 2026-11-29, 34 of 612 rounds used one and
+    /// the log did not say why the other 474 never tried.
+    var speculateBlocker: String? {
+        if !speculate { return "off in Settings" }
+        if inventory.needed { return "inventory" }
+        if FrameMode.current == .snap { return "snap frames" }
+        if StepWaits.moving { return "screen moving" }
+        if roundDroppedByPause { return "paused" }
+        if JevGate.hold { return "model looks next" }
+        if !steering.isEmpty { return "steering" }
+        if connectionChanged(since: acceptedLookLinks) { return "connection changed" }
+        if checkpointReason != nil { return "checkpoint" }
+        return nil
+    }
+
+    /// Whether a look-ahead started now, from the early frame, would stand. 2026-11-27: 201 of the day's Hy calls
+    /// (16%, 19% on an iPhone 8 Plus) were look-aheads thrown away and sent again: the screen was still moving at the
+    /// early settle and moved on in the rest of the wait ("screen moved"), or no frame from after the action had come
+    /// yet, so the early verdict was a guess the later one replaced ("prompt changed"; confirmStill's `noframe`).
+    /// Either way the early prompt is superseded: skip it, and the round looks once after the full settle, as it does
+    /// when a tap needs landing. A screen that stood still with a frame from after the action keeps its look-ahead.
+    func lookAheadStands(stood: Bool) -> Bool {
+        guard stood else {
+            DebugLog.write("look-ahead skipped: the screen was still moving at the early settle")
+            return false
+        }
+        guard frameSince(lastActed) else { return false }  // awaitFrameSinceAction logged it
+        return true
+    }
+
+    /// Waits up to `most` s for a frame captured after the last action. 2026-11-29: 27 look-aheads were skipped for
+    /// want of one, at ~4 fps the next frame is usually a few hundred ms away.
+    func awaitFrameSinceAction(most: Double = 0.5) async -> Bool {
+        let started = now()
+        while !frameSince(lastActed) {
+            if now() - started >= most || Task.isCancelled {
+                DebugLog.write("look-ahead skipped: no frame from after the action yet")
+                return false
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return true
     }
 
     func prepareFrame(_ jpeg: Data?) {
         guard let jpeg else { return }
-        framePrep.start(jpeg, wantTree: screenTree && !serverTree)
+        framePrep.start(jpeg, wantTree: wantsTree)
     }
 
     func startSpeculative() {
@@ -183,16 +271,32 @@ extension AgentLoop {
             if !(error is CancellationError) { DebugLog.write("speculative look dropped: \(error.localizedDescription)") }
             return nil
         }
-        let pointer = pointerAt
-        if let frame, let nowFrame = screen?.frame,
-           await Vision.off({ Vision.changed(frame, nowFrame, ignore: [pointer]) }) {
-            specCancelled = true
-            trace?.write(kind: "llm_cancelled", ["reason": .str("screen moved")])
-            return nil
-        }
         var acts: [JObject]
         do { acts = try Actions.parseActions(text) } catch { return nil }
         guard !acts.isEmpty else { return nil }
+        let pointer = pointerAt
+        if let frame, let nowFrame = screen?.frame,
+           await Vision.off({ Vision.changed(frame, nowFrame, ignore: [pointer]) }) {
+            // A done sends nothing, so a screen that moved after the look cannot make it miss. Dropped, it was asked
+            // again and came back done every time on the test phone: the
+            // run sat at its end and a person who saw the goal done stopped it first. Taken now (Actions.onlyDone).
+            guard Actions.onlyDone(acts) else {
+                specCancelled = true
+                trace?.write(kind: "llm_cancelled", ["reason": .str("screen moved")])
+                return nil
+            }
+            DebugLog.write("speculative look: its done is taken though the screen moved after it (a done sends nothing)")
+            trace?.write(kind: "spec_done_kept", ["reason": .str("screen moved")])
+        }
+        // a tap whose only change was beside its target can be the pointer's hover highlight, the press not taken:
+        // a run ended "done" reading the screen from before it (Calculator's "=", 2026-12-07, harness on the test
+        // phone). The look after the full settle and the tap's landing check decides instead; only this case waits.
+        if specAfterNearChange, acts.contains(where: { $0["action"]?.str == "done" }) {
+            specCancelled = true
+            trace?.write(kind: "llm_cancelled", ["reason": .str("done after a change beside the tap")])
+            DebugLog.write("speculative look dropped: done right after a tap that changed only beside its target")
+            return nil
+        }
         if !inPart, let checked = try await confirmDone(acts, prompt),
            let theirs = try? Actions.parseActions(checked.0) {
             (text, seconds, frame, acts) = (checked.0, seconds + checked.1, checked.2 ?? frame, theirs)

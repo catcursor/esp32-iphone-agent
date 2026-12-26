@@ -14,6 +14,24 @@ extension AgentLoop {
     /// The previous round changed nothing on screen, so a tap may have landed off target.
     var missed: Bool { lastSent?["changed"] == .bool(false) }
 
+    /// Twice in a row a tap that changed the screen was undone at once (back): the taps open the wrong thing, so the
+    /// next one finds the pointer before it presses (aim, ~2 s; it also feeds Recalibration). Taps that land far
+    /// off can open a wrong page every time; the screen changes, so no landing is ever checked and nothing recalibrates.
+    var backedOut: Bool {
+        let sent = steps.filter { $0["action"]?.str != "plan" && $0["action"]?.str != RepeatGuard.action }.suffix(4)
+        guard sent.count == 4 else { return false }
+        let a = Array(sent)
+        return stride(from: 0, to: 4, by: 2).allSatisfy { a[$0]["action"]?.str == "tap" && a[$0]["changed"] == .bool(true)
+            && a[$0 + 1]["action"]?.str == "back" }
+    }
+
+    /// Two taps at one spot (within 5 units), both by coordinates.
+    static func sameSpot(_ a: JObject, _ b: JObject) -> Bool {
+        guard a["action"]?.str == "tap", b["action"]?.str == "tap", let ax = a["x"]?.double, let ay = a["y"]?.double,
+              let bx = b["x"]?.double, let by = b["y"]?.double else { return false }
+        return abs(ax - bx) <= 5 && abs(ay - by) <= 5
+    }
+
     /// A tap where the last one went: that one didn't do what was meant even if the screen moved (Duolingo's
     /// animated mascot read three misses just above the "water" tile as changed, 2026-11-06).
     func retaps(_ a: JObject) -> Bool {
@@ -26,17 +44,38 @@ extension AgentLoop {
     /// What an action did, the way a terminal shows a command's result.
     static func effect(_ s: JObject) -> String {
         guard let changed = s["changed"]?.bool else { return s["stale"] == .bool(true) ? staleEffect : "" }  // stale: iPad
-        var out = changed ? " -> screen changed" : " -> screen did NOT change"
+        // no frame came after it (confirmStill): unknown, not "did NOT change", which sent models into a repeat
+        var out = changed ? " -> screen changed" : s["noframe"] == .bool(true) ? staleEffect : " -> screen did NOT change"
         let app = s["app"]?.str ?? ""
         switch s["opened"]?.str.flatMap(OpenResult.init(rawValue:)) {
         case .opened?: out += "; \(app) is open"
         case .notFound?: out += "; Spotlight lists no app named \(app)"
-            + " (the search is still on screen): open it by the name this \(DeviceKind.name) shows, in its language"
-        case .notOpened?: out += "; \(app) did not open (Return on its top hit did nothing):"
+            + " (the search is still on screen): open it by the name this \(DeviceKind.name) shows, in its language."
+            + " A row under Suggestions is a web search and opens the browser, never the app: with no app row"
+            + " for it, the app is not installed"
+        case .spotlightStayed?: out += "; \(app) did not open (Spotlight stayed up after tapping its row and Return):"
             + " if Spotlight still lists it, tap its icon there"
-        case .already?: out += "; \(app) is already open (this screen is one of its pages), so nothing was sent:"
-            + " tap back (top left) or its tabs to reach the page you need"
+        case .notOpened?: out += "; \(app) did not open: Spotlight listed it, then closed without opening it"
+        case .notUp?: out += "; \(app) was not opened: Spotlight did not come up (cmd+space and the Search button"
+            + " brought nothing up), so nothing was typed. On the Home Screen, tap its icon"
+        case .stuckInApp?: out += "; \(app) was not opened: Home did not leave the app in front (two flicks and the"
+            + " AssistiveTouch menu's Home), so Spotlight was not tried over it"
+        case .ownApp?: out += "; \(app) did not open: this agent app came to the front instead (sent Home)"
+        // the steps' word, not the screen's: a tap on the status bar's back link, a link to another app or a swipe
+        // home leaves the app unseen, and "this screen is one of its pages" kept the model over Safari, WeChat and the
+        // Home Screen (2026-12-05: 3 of 4 user runs), so the model, who sees the screen, decides
+        case .already?: out += "; nothing was sent: the steps say \(app) is still open (no Home or other open since)."
+            + " If this screen is \(app), tap back (top left) or its tabs to reach the page you need;"
+            + " if it shows another app or the Home Screen, `open \(app)` again and it opens for real"
+        case .store?: out += "; \(app) is not installed: Spotlight's row opened its App Store page (back on the Home"
+            + " Screen now). Do not download it: tell the user it is not installed"
+        case .failedBefore?: out += "; \(app) already failed to open twice by name, so it was not searched again: look"
+            + " for its icon on the Home Screen or in the App Library (swipe left past the last page); if it is not there,"
+            + " tell the user it is not installed. A WeChat mini-program or group is not an app: open WeChat and search it there"
         default: break
+        }
+        if s["home"]?.str == Self.homeMissedWord {
+            out += "; Home did NOT reach the Home Screen: the app is still in front after two flicks and the AssistiveTouch menu's Home"
         }
         if let typed = s["typed"]?.str { out += "; typing stopped: \(typed)" }
         if let cleared = s["cleared"]?.str { out += "; clear: \(cleared)" }
@@ -71,6 +110,53 @@ extension AgentLoop {
         }
     }
 
+    /// The first tap's target changed after the look, but in place, and it changes again a moment later: a countdown
+    /// ring, a timer, a video under the button. Not a page that loaded more and moved the target (that is one big
+    /// change, then still). 12-04, a WePoker run: a countdown ring around the seat cancelled the first tap of two
+    /// rounds, each costing a whole look. Asked only after the check found a change: one frame ~0.15 s later, never a
+    /// look. No newer frame in time (snap mode): false, the look is repeated as before.
+    func targetKeepsChanging(_ seen: Data?, _ frame: Data?, at p: CGPoint, ignore: [CGPoint]) async -> Bool {
+        guard !(await Vision.off({ Vision.bigChange(seen, frame, ignore: ignore) })),
+              let next = await screen?.fresh(since: now() + Self.targetRecheckAfter, timeout: 0.5) else { return false }
+        return await Vision.off { Vision.changed(frame, next, at: p, ignore: ignore, unknown: false) }
+    }
+    static let targetRecheckAfter = 0.15
+
+    /// Text the board would type as pinyin, accents or not at all: worth the Manina keyboard. Plain ASCII is faster
+    /// as keys.
+    nonisolated static func typesThroughKeyboard(_ text: String) -> Bool {
+        text.unicodeScalars.contains { !$0.isASCII }
+    }
+
+    static let typedWhole = "typed and read back: the field holds all of it (a long text shows only its end there, the start scrolled out of view); go on (do not clear it or type it again)"
+    /// The fast way typed it but could not read it back (HanTyper.Fast.trusted): 2026-11-30 its pinyin stayed as letters
+    /// in Notes and typedWhole told the model not to touch it.
+    nonisolated static let typedUnsure = HanTyper.trustedNote
+
+    /// The last gesture typed a text and read it back whole, and this `type` is part of it: the model saw only the end
+    /// of a long text in its field and typed that end again, on top (2026-11-23, three runs in a row: "订好了，七点之前
+    /// 到就行。", "七点之前到就行。"). Not typed; the model is told the field already holds it.
+    static func typedAlready(_ text: String, after steps: [JObject]) -> String? {
+        guard let last = steps.last(where: { Actions.gestures.contains($0["action"]?.str ?? "") }),
+              last["action"]?.str == "type", last["result"]?.str == typedWhole, let whole = last["text"]?.str else { return nil }
+        let part = HanTyper.core(text)
+        guard !part.isEmpty, HanTyper.core(whole).contains(part) else { return nil }
+        return "not typed: the field already holds \"\(text)\" (the last type put all of \"\(whole.suffix(40))\" in and read "
+            + "it back; a long text shows only its end in the field). Go on to the next step of the goal, e.g. send"
+    }
+
+    /// Nothing typed: no text field had focus (ManinaTyper.noField).
+    nonisolated static func noFieldNote(_ text: String) -> String {
+        "nothing typed: no text field has focus (no keyboard on screen, and none came up). Tap the text field first,"
+            + " then type \"\(text)\" again"
+    }
+
+    /// After the typing stopped part way: what to do with the rest. Nothing went in at all (the field had no focus):
+    /// "in shorter pieces" would only repeat the miss; the note already says to tap the field first.
+    static func restHint(_ rest: String, of text: String) -> String {
+        HanTyper.core(rest) == HanTyper.core(text) ? "" : "; type the rest yourself, in shorter pieces"
+    }
+
     /// What `open` found, or what `type` could not type: a field for the step (nil for every other action).
     @discardableResult
     func perform(_ action: JObject, aim: Bool = false) async throws -> (field: String, value: String)? {
@@ -80,28 +166,95 @@ extension AgentLoop {
         let a = try geometry.map { try PadGeometry.toScreen(action, $0) } ?? action
         func p(_ k: String) -> Double { (a[k]?.double ?? 0) / 1000 }
         switch a["action"]?.str {
-        case "tap": try await phone.tap(p("x"), p("y"), aim: aim || a["precise"]?.bool ?? false || missed || retaps(a))
+        case "tap" where a["hold"]?.bool == true:
+            try await moveAssistiveButton(awayFrom: CGPoint(x: p("x"), y: p("y")))
+            try await phone.longPress(p("x"), p("y"))
+        case "tap":
+            let looking = Date()
+            try await moveAssistiveButton(awayFrom: CGPoint(x: p("x"), y: p("y")))
+            DebugLog.write(String(format: "tap: AssistiveTouch button check took %.0f ms", -looking.timeIntervalSinceNow * 1000))
+            try await phone.tap(p("x"), p("y"), aim: aim || a["precise"]?.bool ?? false || missed || retaps(a) || backedOut)
+            if a["count"]?.double == 2 { try await phone.clickAgain() }
+        case "swipe" where a["hold"]?.bool == true:
+            if Self.moveAsideForStrokes { try await moveAssistiveButton(awayFrom: [CGPoint(x: p("x1"), y: p("y1")), CGPoint(x: p("x2"), y: p("y2"))]) }
+            try await phone.pressDrag(p("x1"), p("y1"), p("x2"), p("y2"))
+        case "switch": try await phone.switchApp()
         case "swipe": try await phone.swipe(p("x1"), p("y1"), p("x2"), p("y2"), hold: true)
-        case "path": try await phone.drag(points(a).map { CGPoint(x: $0.x / 1000, y: $0.y / 1000) }, hold: true)
-        case "circle": try await phone.drag(circle(p("x"), p("y"), p("r"), aspect: geometry?.screenAspect ?? screen?.aspect ?? 9 / 19.5), hold: true)
+        // a drawing's stroke under the button (Notes' canvas, 2026-12-04 user runs) starts on it or runs into it
+        case "path":
+            let line = points(a).map { CGPoint(x: $0.x / 1000, y: $0.y / 1000) }
+            if Self.moveAsideForStrokes { try await moveAssistiveButton(awayFrom: line) }
+            try await phone.drag(line, hold: true)
+        case "circle":
+            let ring = circle(p("x"), p("y"), p("r"), aspect: geometry?.screenAspect ?? screen?.aspect ?? 9 / 19.5)
+            if Self.moveAsideForStrokes { try await moveAssistiveButton(awayFrom: ring) }
+            try await phone.drag(ring, hold: true)
         case "type":
             let text = a["text"]?.str ?? ""
-            if Scripts.needsPaste(text) {  // the board can't type it
-                let note = try await pasteInstead(text)
-                sendGuard.typed(text, missing: note == nil ? nil : text)
-                return note.map { ("typed", $0) } ?? ("result", "pasted (the board cannot type this script)")
+            if let note = Self.typedAlready(text, after: steps) {
+                DebugLog.write("type: \"\(text)\" is part of the text the last type put in the field whole; not typed again")
+                return ("result", note)
             }
-            let note = try await phone.type(text)
-            sendGuard.typed(text, missing: note.flatMap(SendGuard.missing))
-            return note.map { ("typed", $0) }
+            // the Manina keyboard, when the user has it on: non-ASCII text (Chinese, other scripts, full-width marks)
+            // goes in whole through it, and the keyboard in use before is put back; anything else, the old way below
+            if Self.typesThroughKeyboard(text), let outcome = try await phone.typeThroughManina(text) {
+                switch outcome {
+                case .typed(false), .skipped(_, false): try await askKeyboardBack()
+                default: break
+                }
+                if case .typed = outcome {
+                    sendGuard.typed(text, missing: nil, at: steps.count + 1)
+                    return ("result", Self.typedWhole)
+                }
+                // no field in focus: nothing pressed, and no keys typed into the app blind (single letters can be its
+                // shortcuts); the model taps the field first
+                if case .skipped(ManinaTyper.noField, _) = outcome {
+                    sendGuard.typed(text, missing: text, at: steps.count + 1)
+                    return ("typed", Self.noFieldNote(text))
+                }
+            }
+            // no clipboard, never a paste into another app: what the board cannot type is not typed
+            if Scripts.needsPaste(text) {
+                sendGuard.typed(text, missing: text, at: steps.count + 1)
+                return ("typed", "nothing typed: the board cannot type this script (only Latin letters and Chinese through"
+                        + " Pinyin); not typed: \"\(text)\"")
+            }
+            let spacesBefore = beforeSpaces(text)
+            var stop = try await phone.typeStop(text)
+            // no Pinyin reached (a third-party keyboard, or none on the phone): the model switches with the globe key once, then the user
+            if let noPinyin = stop, noPinyin.noPinyin { stop = try await askForPinyin(text, noPinyin) }
+            // typed but not read back: never "the field holds all of it" (typedAlready, RetypeGuard skip it), the model looks
+            if stop?.unsure == true {
+                sendGuard.typed(text, missing: nil, at: steps.count + 1)
+                return ("result", Self.typedUnsure)
+            }
+            // the pinyin keyboard stopped part way: what is in the field is what HanTyper read back, the rest is for the model
+            if let stop, let rest = stop.rest, !rest.isEmpty {
+                DebugLog.write("type: the pinyin keyboard stopped part way (\(rest.count) chars left)")
+                sendGuard.typed(text, missing: rest, at: steps.count + 1)
+                return ("typed", SendGuard.listedHint + stop.note + Self.restHint(rest, of: text))
+            }
+            // all in, only full-width marks as ASCII: not part-way, so Enter is not held for it
+            if let stop, stop.asciiMarks {
+                sendGuard.typed(text, missing: nil, at: steps.count + 1)
+                return ("result", stop.note)
+            }
+            if stop == nil, let spacesBefore, let pasted = try await spacesChecked(text, before: spacesBefore) { return pasted }
+            sendGuard.typed(text, missing: stop.flatMap { SendGuard.missing($0.note) }, at: steps.count + 1)
+            // read back whole: the model is told so, or it cleared and retyped a right field for minutes (2026-11-23)
+            return stop.map { ("typed", SendGuard.listedHint + $0.note) }
+                ?? (HanTyper.isHan(text) ? ("result", Self.typedWhole) : nil)
         case "say":  // the Live Speech field: typed, then return speaks it (never the clipboard: it asks first)
             // part of it not typed: not spoken either, half a sentence would go into the call
-            if let missed = try await phone.type(a["text"]?.str ?? "") { return ("typed", missed + "; not said: clear the field and say it again") }
+            if let missed = try await phone.type(a["text"]?.str ?? "") { return ("typed", missed + "; not said: \(SendGuard.clearHint) and say it again") }
             try await phone.key("enter")
             return nil
         case "clear":
             sendGuard.cleared()
-            return try await phone.clearField().map { ("cleared", $0) }
+            let afterType = steps.last(where: { Actions.gestures.contains($0["action"]?.str ?? "") })?["action"]?.str == "type"
+            let note = try await phone.clearField()
+            if afterType, note == FieldClearer.nothingDeleted { return ("cleared", FieldClearer.typedNowhere) }
+            return note.map { ("cleared", $0) }
         case "key":
             // `type` picks the keyboard itself: the model's own ctrl+space flipped it back to English right before a
             // type, and the pinyin it then typed went in as letters (2026-11-13)
@@ -113,13 +266,16 @@ extension AgentLoop {
             // on screen in every app, so "the app's words are still there" always held, and the two flicks that
             // followed collapsed the panel mid-call, 2026-11-14)
             if a["keyOnly"]?.bool == true { try await phone.homeKey() } else { try await phone.goHome(again: homeAgain) }
+            if phone.homeMissed { return ("home", Self.homeMissedWord) }
         case "open":
             let app = a["app"]?.str ?? ""
-            if AlreadyOpen.holds(app, steps) { return ("opened", OpenResult.already.rawValue) }
+            if AlreadyOpen.holds(app, steps), !appLeftFront(), !(await onHomeNow()) { return ("opened", OpenResult.already.rawValue) }
+            if OpenRetry.given(app, after: steps) { return ("opened", OpenResult.failedBefore.rawValue) }
             if HomeSwipeGuard.onHome(steps, startsOnHome: homeAtStart), try await tapHomeIcon(app) {
                 return ("opened", OpenResult.opened.rawValue)
             }
-            return ("opened", try await phone.openApp(app).rawValue)
+            let result = try await phone.openApp(app)
+            return ("opened", try await openOrAsk(app, result).rawValue)
         case "back": return try await backChecked()
         case "wait": return try await waitFor(a).map { ("result", $0) }
         case let other: throw Actions.ParseError(message: "unknown action \(other ?? "nil")")
@@ -137,12 +293,14 @@ extension AgentLoop {
     /// back often did nothing and the model spent a step each time tapping the arrow itself.
     func backChecked() async throws -> (String, String)? {
         guard let phone else { return nil }
-        let before = screen?.frame
+        let (before, wasAt) = (screen?.frame, pointerAt)
         try await phone.goBack()
         lastActed = now()
         _ = await settle()
         let (after, pointer) = (screen?.frame, pointerAt)
-        guard let before, !(await Vision.off { Vision.changed(before, after, ignore: [pointer]) }) else { return nil }
+        // judged by the top bar: a change only lower down (timers, a carousel) is a back that did nothing
+        let swipe = pointerPath(["action": .str("back")], geometry: screen?.geometry)
+        guard let before, !(await Vision.off { Vision.backTaken(before, after, ignore: [wasAt, pointer] + swipe) }) else { return nil }
         // the AssistiveTouch button parked there: tapping it opens its menu, not the page's back (2026-11-18)
         let arrow = (x: Double(Self.backArrow.x) / 1000, y: Double(Self.backArrow.y) / 1000)
         if (AssistiveTouchSpots.all + assistiveHits.map { (x: Double($0.x) / 1000, y: Double($0.y) / 1000) })
@@ -153,8 +311,11 @@ extension AgentLoop {
         }
         // a page with no back arrow (an app's home: a city or a title up there) is left alone
         if let after, let image = Vision.image(after) {
+            // only the top-left corner is read (the whole frame's OCR was 1-3 s of a back that took 5.4 s at the
+            // median, 2026-11-25); a line that starts in it is kept whole
             let size = CGSize(width: image.width, height: image.height)
-            let words = await UITreeOCR.lines(image).filter { line in
+            let corner = image.cropping(to: CGRect(x: 0, y: 0, width: size.width * 0.6, height: size.height * 0.13)) ?? image
+            let words = await UITreeOCR.lines(corner).filter { line in
                 line.box.count == 4 && Double(line.box[0]) < 0.15 * size.width  // below the status bar's clock, above 12%
                     && Double(line.box[1] + line.box[3]) / 2 > 0.055 * size.height && Double(line.box[1] + line.box[3]) / 2 < 0.12 * size.height
             }.map(\.text)
@@ -206,15 +367,38 @@ extension AgentLoop {
 /// Home key, Spotlight and the typing cost 20-57 s and came back to the same app (2026-11-17: `open 美团外卖` from
 /// one of its shop pages, 57 s, not_opened). Nothing is sent; the model is told to go back instead. Asked a second
 /// time in a row, it really opens (the run may have left the app in a way the steps do not show).
+extension AgentLoop {
+    /// The steps say the app is open, but this app itself is in front (a link or a notification brought it up).
+    /// 2026-11-27 open review: failed opens on builds 24/25 were "already open" with this app in front and nothing
+    /// sent. Instant on purpose: an OCR here for the Home Screen cost 1-3 s per such open (13 s on an iPhone X).
+    func appLeftFront() -> Bool { DeviceScreen.foreground }
+
+    /// The Home Screen is showing although no step went there (the user's hand, a swipe from the bottom edge, the app
+    /// closing): an earlier open no longer holds. 2026-12-01: 14 runs answered "already open" over the Home Screen.
+    func onHomeNow() async -> Bool {
+        guard let frame = screen?.frame else { return false }
+        return await Pointer.onHomeScreen(frame)
+    }
+}
+
 enum AlreadyOpen {
     static func holds(_ app: String, _ steps: [JObject]) -> Bool {
         let sent = steps.filter { $0["action"]?.str != "plan" && $0["action"]?.str != RepeatGuard.action }
         if let last = sent.last, last["action"]?.str == "open", last["opened"]?.str == OpenResult.already.rawValue { return false }
+        // asked again right after it was opened: the model does not see it on screen, so it is opened for real
+        // (2026-11-27, case 37: a wrong Spotlight tap said "opened", the next open said "already open" over an App
+        // Store page, and the model gave up as "not installed")
+        if let last = sent.last, last["action"]?.str == "open", same(last["app"]?.str ?? "", app) { return false }
         for s in sent.reversed() {
             switch s["action"]?.str {
-            case "home": return false
+            // the app switcher puts whatever app was picked in front (2026-12-06, harness on the test phone: after a
+            // switch to Settings, open Notes said "already open")
+            case "home", "switch": return false
             case "open":
                 guard same(s["app"]?.str ?? "", app) else { return false }
+                // "already open" once per real open: the model asking again after it means the app is not in front
+                // (2026-12-03: a Xianyu coin task linked over to Taobao, and 13 opens in a row said "already open")
+                if s["opened"]?.str == OpenResult.already.rawValue { return false }
                 if s["opened"]?.str == OpenResult.opened.rawValue { return true }
             default: continue
             }
@@ -230,9 +414,37 @@ enum AlreadyOpen {
 
 /// Swipes have no momentum, and a long one skips what was between (scrolled past unseen); the prompt asks for
 /// 100-250, the code holds it to that. A swipe from a screen edge (Control Center, Notification Center, Back)
-/// keeps its length.
+/// keeps its length, and so does a page turn (`page` or longer: a video feed's next video, a whole page): cut to 300,
+/// and to 193 on phones whose lists glide on, 41 of 59 swipes in video feeds didn't move to the next video and users
+/// stopped the runs as looping (2026-11-27, 78 runs of build 25). The limit never drops below `floor`.
 enum SwipeClamp {
-    static let limit = 300.0, edge = 80.0  // Control Center swipes start ~50 from the top
+    static let limit = 400.0, floor = 300.0, page = 600.0, edge = 80.0  // Control Center swipes start ~50 from the top
+
+    /// The limit on a phone whose lists glide `gain` times as far as the swipe.
+    static func limit(gain: Double) -> Double { max(floor, limit / max(1, gain)) }
+
+    /// A goal about watching videos one after another in a full-screen feed (not reading a list of them: a no-play goal).
+    static func feed(_ goal: String) -> Bool {
+        let g = goal.lowercased()
+        guard !MediaStop.forbidsPlaying(goal) else { return false }
+        return ["看视频", "刷视频", "个视频", "下一个视频", "下一条视频", "短视频", "watch video", "next video", "videos", "reels", "shorts"]
+            .contains { g.contains($0) }
+    }
+
+    /// In a feed, a vertical swipe of `turn`+ units is the move to the next (or last) video: sent as the full swipe
+    /// that turns one, 850 to 150. 2026-11-27 (快手, acceptance case 101): three swipes of ~395 units, cut a little,
+    /// never left the first video; the one of 700 did, and the run named the second video's author as the fifth's.
+    static let turn = 250.0
+    static func pageTurn(_ a: inout JObject) {
+        let x1 = a["x1"]?.double ?? 0, y1 = a["y1"]?.double ?? 0, x2 = a["x2"]?.double ?? 0, y2 = a["y2"]?.double ?? 0
+        let (dx, dy) = (x2 - x1, y2 - y1)
+        let fromEdge = x1 < edge || x1 > 1000 - edge || y1 < edge || y1 > 1000 - edge
+        guard abs(dy) >= turn, abs(dy) > 2 * abs(dx), !fromEdge, hypot(dx, dy) < 700 else { return }
+        let x = Int(((x1 + x2) / 2).rounded())
+        (a["x1"], a["x2"]) = (.int(x), .int(x))
+        (a["y1"], a["y2"]) = dy < 0 ? (.int(850), .int(150)) : (.int(150), .int(850))
+        a["result"] = .str("sent as a whole video's swipe (\(dy < 0 ? "850 to 150" : "150 to 850")): one per video in a feed")
+    }
 
     /// The model's swipe, cut to the limit (its end moved, a note for the next round). Replayed swipes are not.
     static func apply(_ a: inout JObject, limit: Double = limit) {
@@ -248,7 +460,7 @@ enum SwipeClamp {
         let x1 = a["x1"]?.double ?? 0, y1 = a["y1"]?.double ?? 0, x2 = a["x2"]?.double ?? 0, y2 = a["y2"]?.double ?? 0
         let length = hypot(x2 - x1, y2 - y1)
         let fromEdge = x1 < edge || x1 > 1000 - edge || y1 < edge || y1 > 1000 - edge
-        guard length > limit, !fromEdge else { return (x2, y2, false) }
+        guard length > limit, length < page, !fromEdge else { return (x2, y2, false) }
         let k = limit / length
         return (x1 + (x2 - x1) * k, y1 + (y2 - y1) * k, true)
     }
@@ -320,11 +532,36 @@ enum IslandGuard {
 /// - N7: the goal was reached, and the same text was typed and sent again (QQ, ~4 times in one run).
 /// Held once each, with the reason for the model; the same Enter again goes through (a search run twice is
 /// legitimate). A `clear` or a complete `type` starts over.
+/// A tap on a send button (发送 / Send, label under the tap) is held the same way (2026-11-22: a DM went out garbled
+/// through the Send button, which no check saw).
+/// A real send (that button, or Enter while a 发送 / Send key or button shows low on the screen) is a hard gate
+/// (`send`, 2026-11-23, Wiki #1007: half-typed and garbled messages kept going out after the one hold): held once,
+/// then the user is asked, only on hard evidence: the typer said part is missing and the screen does not show it,
+/// or Chinese text whose characters are mostly not on the screen (pinyin letters went in). Built not to stop a
+/// normal run: the screen overrules the typer when it shows the text; an OCR slip (emoji, punctuation, one wrong
+/// character) is not evidence; text typed over `recentType` steps ago (a search never entered) and the same text
+/// sent again (one reply to several chats) only get the old single hold. Enter in a search field stays soft.
 struct SendGuard {
     private(set) var missing: String?  // what the last `type` did not get into the field
     private(set) var pending: String?  // the last complete `type`, not yet entered
     private(set) var sent: [String: Int] = [:]  // text -> the step that entered it
-    private var heldIncomplete = false, heldRepeat: String?
+    private var heldIncomplete = false, heldRepeat: String?, heldUnseen = false
+    private(set) var typedAt: Int?  // the step of the last `type`
+    static let recentType = 6  // steps: a send this long after the type is not about that text any more
+
+    enum Verdict: Equatable {
+        case go
+        case hold(String)  // the model's note: not sent, why, what to do
+        case ask(String)   // the user decides (a confirm reason, "send: ...")
+        var isHold: Bool { if case .hold = self { return true } else { return false } }
+    }
+    /// How to empty a field the agent typed into: its own `clear` action (keyboard deletes). A 清空 / Clear button on
+    /// screen stops the run at the pay guard (2026-11-20: tapped to undo half a typed name, the user had to stop it).
+    static let clearHint = "empty the field with the clear action (never a 清空 / Clear button on screen)"
+    /// First thing a part-way `type` tells the model: the app's suggestions often list the target already (2026-11-20:
+    /// 西岸艺术中心 sat under the field while the run went on typing). Starts a note, ends with a space.
+    static let listedHint = "If the screen already lists what the goal needs (a suggestion or result under the field),"
+        + " tap it instead of typing more. "
 
     /// The part a `type` note says is missing (`not typed: "..."`). Every note is a problem (a word cleared, symbols
     /// wrong, nothing typed): "" when it does not say what is missing (the whole text is then taken as unsure).
@@ -334,8 +571,9 @@ struct SendGuard {
         return rest
     }
 
-    mutating func typed(_ text: String, missing: String?) {
+    mutating func typed(_ text: String, missing: String?, at step: Int? = nil) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        typedAt = step
         if let missing {
             self.missing = missing.isEmpty ? text : missing
             pending = nil
@@ -347,23 +585,173 @@ struct SendGuard {
     }
 
     mutating func cleared() {
-        (missing, pending, heldIncomplete) = (nil, nil, false)
+        (missing, pending, heldIncomplete, heldUnseen) = (nil, nil, false, false)
     }
 
-    /// Before Enter at `step`: a reason to hold it back, or nil to send it.
-    mutating func enter(step: Int) -> String? {
+    /// Labels of a button that sends what was typed: the whole label, as PayGuard reads it.
+    static let sendWords: Set<String> = ["发送", "发布", "回复", "send", "post", "reply"]
+
+    static func isSend(_ label: String?) -> Bool {
+        guard let label = label?.trimmingCharacters(in: .whitespaces).lowercased(), !label.isEmpty else { return false }
+        return sendWords.contains(label)
+    }
+
+    /// Before Enter (or a tap on a send button: `again` names it) at `step`: a reason to hold it back, or nil to send it.
+    mutating func enter(step: Int, again: String = "key enter again") -> String? {
         if let missing, !heldIncomplete {
             heldIncomplete = true
-            return "not sent: the field holds only part of the text (not typed: \"\(missing)\"). Type the rest first,"
-                + " or clear the field; key enter again to send it as it is"
+            return "not sent: the field holds only part of the text (not typed: \"\(missing)\"). " + Self.listedHint
+                + "Else type the rest first, or \(Self.clearHint) and type it all again; \(again) to send it as it is"
         }
         if let text = pending, let at = sent[text], heldRepeat != text {
             heldRepeat = text
             return "not sent: \"\(text)\" was already entered at step \(at). If it is on screen, the goal may be done;"
-                + " key enter again only to enter it a second time"
+                + " \(again) only to enter it a second time"
         }
-        if let text = pending { sent[text] = step }
-        (pending, missing, heldIncomplete, heldRepeat) = (nil, nil, false, nil)
+        went(step: step)
         return nil
+    }
+
+    /// Before a real send at `step`. `lines`: the screen the model saw, when it shows the field as typed (nil: typed
+    /// in this same round, after that screen was taken, or not read).
+    mutating func send(step: Int, lines: [DemoAnalysis.Line]?, again: String) -> Verdict {
+        if let at = typedAt, step - at > Self.recentType {  // an old type: the soft hold, never asked
+            return enter(step: step, again: again).map { .hold($0) } ?? .go
+        }
+        if let missing {
+            if let lines, Self.seen(missing, in: lines) >= 0.8 {  // the field shows it: the typer's note was wrong
+                went(step: step)
+                return .go
+            }
+            if !heldIncomplete {
+                heldIncomplete = true
+                return .hold("not sent: the field holds only part of the text (not typed: \"\(missing)\"). "
+                    + Self.listedHint + "Else type the rest first, or \(Self.clearHint) and type it all again")
+            }
+            return .ask("send: the field holds only part of the message (not typed: \"\(missing)\")")
+        }
+        if let text = pending, let lines, HanTyper.isHan(text), Self.seen(text, in: lines) < 0.5 {
+            if !heldUnseen {
+                heldUnseen = true
+                return .hold("not sent: \"\(text)\" is not seen in the field (the keyboard may have typed letters or"
+                    + " other words). Look at the field: \(Self.clearHint) and type it again if it is wrong; \(again) if it is right")
+            }
+            return .ask("send: the typed message \"\(text)\" is not seen in the field")
+        }
+        // the same text again: held once (a reply sent twice), then sent (one reply to several chats)
+        return enter(step: step, again: again).map { .hold($0) } ?? .go
+    }
+
+    /// How much of `text` the screen shows, 0-1: Chinese by its characters (any order: an OCR slip on one character,
+    /// a wrapped line), other text whole; emoji, punctuation and spaces are left out (OCR drops them).
+    static func seen(_ text: String, in lines: [DemoAnalysis.Line]) -> Double {
+        func core(_ s: String) -> [Character] {
+            Scripts.fold(s).filter { $0.isLetter || $0.isNumber }
+        }
+        let want = core(text), screen = core(lines.map(\.text).joined())
+        guard !want.isEmpty else { return 1 }
+        let han = want.filter { HanTyper.isHan(String($0)) }
+        if han.isEmpty { return String(screen).contains(String(want)) ? 1 : 0 }
+        let there = Set(screen)
+        return Double(han.filter { there.contains($0) }.count) / Double(han.count)
+    }
+
+    /// The send went out (or the user said yes to it): what was typed counts as sent, the holds start over.
+    mutating func went(step: Int) {
+        if let text = pending { sent[text] = step }
+        (pending, missing, heldIncomplete, heldRepeat, heldUnseen) = (nil, nil, false, nil, false)
+    }
+
+    /// Whether Enter sends: a 发送 / Send key or button reads in the lower half of the screen (the keyboard's return
+    /// key, or the app's button next to the field). A search field's key reads 搜索 / Search / 前往; 回复 / Reply
+    /// do not count here (a comment list shows one under every comment).
+    static let enterSendWords: Set<String> = ["发送", "发布", "send", "post"]
+    static func sendShown(_ lines: [DemoAnalysis.Line]) -> Bool {
+        lines.contains { $0.y >= 500 && enterSendWords.contains($0.text.trimmingCharacters(in: .whitespaces).lowercased()) }
+    }
+
+}
+
+/// The AssistiveTouch button (a mouse on an iPhone needs AssistiveTouch, so it rests at a screen edge) over a tap's
+/// target: the tap opened its menu instead. 2026-11-27: Calendar's 28th and a route panel's X, both aimed right, both
+/// under the button at the right edge's middle. The button is dragged to the other half of its edge first.
+extension AssistiveButton {
+    /// The button's radius as a fraction of the screen's width (60 pt of a 390 pt wide screen, a little margin).
+    static let reach = 0.085
+
+    /// `tap` lands on the button at `button` (fractions; `aspect` = width / height).
+    static func covers(_ button: CGPoint, tap: CGPoint, aspect: Double) -> Bool {
+        let dx = Double(tap.x - button.x), dy = Double(tap.y - button.y) / aspect
+        return (dx * dx + dy * dy).squareRoot() <= reach
+    }
+
+    /// The menu the button opens (its top-level items), in the mirrored picture after all (2026-11-27, two traces).
+    static let menuWords = ["notification center", "control center", "device", "siri", "home", "custom",
+                            "通知中心", "控制中心", "设备", "主屏幕", "自定"]
+
+    /// The button's menu is open: four of its items read on the screen.
+    static func menuShown(_ lines: [String]) -> Bool {
+        let read = Set(lines.map { $0.lowercased().trimmingCharacters(in: .whitespaces) })
+        let joined = read.joined(separator: " ")
+        return menuWords.filter { read.contains($0) || joined.contains($0) && $0.count > 6 }.count >= 4
+    }
+
+    /// Where to put the button out of the way of `tap`: the same edge, the other half of the screen.
+    static func aside(_ button: CGPoint, from tap: CGPoint) -> CGPoint {
+        CGPoint(x: button.x, y: tap.y < 0.5 ? 0.78 : 0.22)
+    }
+}
+
+extension AgentLoop {
+    /// Before a tap at `p`: the AssistiveTouch button on the current frame over it is moved aside.
+    func moveAssistiveButton(awayFrom p: CGPoint) async throws { try await moveAssistiveButton(awayFrom: [p]) }
+
+    /// Moving the button aside before a long-press drag, a path or a circle (as before a tap) costs a button check on
+    /// every such stroke. Off until its time is measured on the 13 Pro (Henry 2026-12-05); on with the launch argument
+    /// `-assistiveMoveAsideStrokes YES` or the defaults key.
+    static var moveAsideForStrokes: Bool { UserDefaults.standard.bool(forKey: "assistiveMoveAsideStrokes") }
+
+    /// Before a drag or a stroke through `points`: the button over any of them is moved aside.
+    func moveAssistiveButton(awayFrom points: [CGPoint]) async throws {
+        guard var p = points.first else { return }
+        guard let phone, let screen, screen.live, let jpeg = screen.frame, let image = Vision.image(jpeg) else { return }
+        // a faded button over busy content can escape the match; a tap of this run that opened its menu says where it
+        // is (2026-12-03: the faded button sat on Phone's Contacts tab, unseen, and two taps opened the menu)
+        func known() -> CGPoint? {
+            assistiveHits.map { CGPoint(x: $0.x / 1000, y: $0.y / 1000) }.first { hit in
+                points.contains { AssistiveButton.covers(hit, tap: $0, aspect: screen.aspect) }
+            }
+        }
+        var found = await Vision.off({ AssistiveButton.find(image) })
+        if found == nil, known() == nil {
+            // no button at an edge: its menu may be open (an earlier tap landed on it). A tap outside closes it.
+            DebugLog.write("tap: AssistiveTouch button not found; reading the screen for its menu")
+            let lines = await UITreeOCR.lines(image, fast: true).map(\.text)
+            guard AssistiveButton.menuShown(lines) else { return }
+            DebugLog.write("tap: the AssistiveTouch menu is open; closing it with a tap above it first")
+            try await phone.tap(0.5, 0.12, aim: false)
+            try await Task.sleep(nanoseconds: 400_000_000)
+            // the last tap opened it, so the button is there; the menu came up after that step's own check (2026-12-03,
+            // 13 Pro: the button on Phone's Contacts tab opened the menu twice before its spot was known)
+            if let x = steps.last(where: { $0["action"]?.str == "tap" })?["x"]?.double,
+               let y = steps.last(where: { $0["action"]?.str == "tap" })?["y"]?.double {
+                assistiveHits.append(CGPoint(x: x, y: y))
+            }
+        }
+        found = found ?? known()
+        guard let button = found,
+              let hit = points.first(where: { AssistiveButton.covers(button, tap: $0, aspect: screen.aspect) }) else { return }
+        p = hit
+        // the other half of the edge, unless a stroke runs there too
+        let to = [AssistiveButton.aside(button, from: p), AssistiveButton.aside(button, from: CGPoint(x: p.x, y: 1 - p.y))]
+            .first { spot in !points.contains { AssistiveButton.covers(spot, tap: $0, aspect: screen.aspect) } }
+            ?? AssistiveButton.aside(button, from: p)
+        DebugLog.write(String(format: "tap (%.3f, %.3f): the AssistiveTouch button is there (%.3f, %.3f); dragged to (%.3f, %.3f) first",
+                   p.x, p.y, button.x, button.y, to.x, to.y))
+        try await phone.drag([button, to], hold: true)
+        AssistiveButton.lastSpot = to
+        // the button left that spot: a later tap there is a plain tap, not another drag from empty content
+        assistiveHits.removeAll { AssistiveButton.covers(CGPoint(x: $0.x / 1000, y: $0.y / 1000), tap: button, aspect: screen.aspect) }
+        try await Task.sleep(nanoseconds: 400_000_000)  // the button settles against the edge
     }
 }

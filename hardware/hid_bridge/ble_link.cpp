@@ -8,11 +8,22 @@
 // reply or an ATT write response never queues behind more than ~2 KB of video. It also leaves MBUF_RESERVE host
 // blocks free, and never sends while a reply or status is waiting.
 #include "ble_link.h"
+#include "ble_hid.h"
+#include "ble_hid_target.h"
+#include "ble_slots.h"
+#include "hid_mode.h"
 #include <atomic>
+#include <utility>
 #include <esp_heap_caps.h>
-#include <esp_random.h>
+#include <esp_mac.h>
 #include <NimBLEDevice.h>
+#include <Preferences.h>
 #include "nimble/nimble/host/include/host/ble_hs.h"
+#ifdef HID_TRANSPORT_BLE
+extern "C" {
+#include "nimble/nimble/host/src/ble_hs_priv.h"  // one link's ATT channel (hideHidFrom)
+}
+#endif
 #include "netcfg.h"
 #include "cli_link.h"
 #include "src/cli/cli_proto.h"
@@ -40,15 +51,23 @@ const uint32_t CMD_ACTIVE_MS = 1000;       // ... i.e. for this long after a `cm
 const int MBUF_DATA = MYNEWT_VAL(MSYS_1_BLOCK_SIZE) - 16;  // payload per block (16 B mbuf header)
 // Up to MAX_PEERS centrals at once: the phone's app, plus a computer (the esp32agent CLI, or a debug harness).
 const int MAX_PEERS = 2;
-const uint32_t PLAIN_GRACE_MS = 15000;     // a link neither encrypted (app) nor a CLI session by then is dropped
+const uint32_t PLAIN_GRACE_MS = 15000;     // a link with no job by then (ble_slots.h) is dropped
 // One legacy advertising set wears one identity at a time: the app's (public address, service 0000) or the CLI's
 // (a random static address made at boot, service 0010; it never bonds, so no central holds a stale bond for it,
 // docs/cli-protocol.md). Two sets at once need extended advertising, which cost ~9 KB of internal RAM (2026-10-21).
-// A link up on one identity advertises the other; with none, the app's holds 3/4 of each second.
-enum AdvId { ADV_NONE, ADV_APP, ADV_CLI };
+// A link up on one identity advertises the other; with none, the app's holds 3/4 of each second (ble_slots.h).
 const uint32_t ADV_CYCLE_MS = 1000, ADV_CLI_MS = 250;
 
 enum { CH_REPLY, CH_STATUS, CH_VIDEO, CH_CLI, CH_COUNT };
+
+struct Command {
+#ifdef HID_TRANSPORT_BLE
+  uint32_t hidSession;
+#endif
+  char origin;
+  uint32_t recv;  // millis() when it came in, so a slow reply can say where its time went
+  char line[CMD_MAX - 1];
+};
 
 struct Text {
   char dest;  // FROM_APP or FROM_CLI: whose reply this is
@@ -61,16 +80,22 @@ static NimBLEServer *server;
 static NimBLECharacteristic *chars[CH_COUNT], *netChar, *cliIn, *cliInNR;
 static QueueHandle_t cmdQueue, replyQueue;
 static SemaphoreHandle_t statusLock;
-static Text statusText, cliStatus;
+static Text statusText;
+static String cliStatus;
 static bool statusDirty, cliStatusDirty;
 static volatile uint32_t connAt[MAX_PEERS];
 static std::atomic<int> ctrlPending;  // replies queued or sending + a status waiting; video yields to them
 static volatile int peers[MAX_PEERS] = {-1, -1};
 static volatile bool subscribed[MAX_PEERS][CH_COUNT];
+#ifdef HID_TRANSPORT_BLE
+static std::atomic<int> trustedPhone[MAX_PEERS] = {-1, -1};
+static bool hidSubscribed[MAX_PEERS];  // Only accessed by NimBLE subscription, authentication and disconnect callbacks.
+#endif
 static uint32_t winStart, winBytes;  // touched by the video task only
 static volatile uint32_t kbps;
 static std::atomic<uint32_t> drops, replyDrops;
-static volatile uint32_t lastCmdMs;  // last `cmd` write: replies are expected, keep video's share small
+static std::atomic<uint32_t> videoNotifies, videoBytes, notifyWaits, maxNotifyWait;  // ble_diag
+static volatile uint32_t lastCmdMs;  // last command or computer frame: answers are expected, keep video's share small
 static volatile uint32_t appSeenMs;  // last command from the app that drives the phone
 // An app that only pings (every 2 s, in the background too) and logs is idle and lets the CLI in; its next real
 // command takes the board back (2026-10-21: the app in the background held the board for good).
@@ -81,7 +106,11 @@ static bool appWorks(const String &line) {
   int sp = line.indexOf(' ');
   String cmd = sp < 0 ? line : line.substring(sp + 1);
   return cmd != "ping" && !cmd.startsWith("log ") && cmd != "move 1 0" && cmd != "move -1 0" &&
-         !cmd.startsWith("hear");  // sharing what it heard with the CLI doesn't take the phone from it
+         !cmd.startsWith("hear")  // sharing what it heard with the CLI doesn't take the phone from it
+#ifdef M5_STOPWATCH
+         && !cmd.startsWith("ui ") && !cmd.startsWith("voice ") && !cmd.startsWith("picks ") && !cmd.startsWith("answer")  // nor what the screen shows
+#endif
+      ;
 }
 
 #if DEBUG_SERIAL
@@ -109,6 +138,13 @@ static bool encrypted(int h) {
   return h >= 0 && ble_gap_conn_find(h, &d) == 0 && d.sec_state.encrypted;
 }
 
+static bool appLink(int handle) {
+#ifdef HID_TRANSPORT_BLE
+  if (hid_ble()) return ble_hid_allows(handle);
+#endif
+  return encrypted(handle);
+}
+
 static int slotOf(int h) {
   for (int i = 0; i < MAX_PEERS; i++)
     if (peers[i] == h) return i;
@@ -121,10 +157,85 @@ static int slotFor(int h) {
   int i = slotOf(h);
   if (i < 0 && (i = slotOf(-1)) >= 0) {
     for (int c = 0; c < CH_COUNT; c++) subscribed[i][c] = false;
+    connAt[i] = millis();  // its grace starts now, not at the last link's onConnect
     peers[i] = h;
   }
   return i;
 }
+
+#ifdef HID_TRANSPORT_BLE
+// The phones: bonded centrals that used the app (subscribed to its replies or status). Only they may be the keyboard
+// target. macOS bonds to the board as a keyboard too and reconnects on its own: as the target it counted as a job,
+// so it held a slot for good, the CLI could not link and the iPhone's app was refused (#199). Kept in NVS, so after a
+// reboot the phone is the target before its app opens. With none recorded yet (a board updated from an older build),
+// any bonded central may be the target, as before; the phone's first app link records it.
+static NimBLEAddress phones[8];
+static int phoneCount;
+
+static bool isPhone(const NimBLEAddress &a) {
+  for (int i = 0; i < phoneCount; i++)
+    if (phones[i] == a) return true;
+  return false;
+}
+
+static void savePhones() {
+  ble_addr_t raw[8];
+  for (int i = 0; i < phoneCount; i++) raw[i] = *phones[i].getBase();
+  Preferences p;
+  p.begin("blephone", false);
+  if (phoneCount) p.putBytes("a", raw, phoneCount * sizeof *raw);
+  else p.remove("a");  // putBytes writes nothing for zero bytes
+  p.end();
+}
+
+static void loadPhones() {
+  ble_addr_t raw[8];
+  Preferences p;
+  p.begin("blephone", true);
+  size_t n = p.getBytesLength("a") / sizeof *raw;
+  if (n > 8 || p.getBytes("a", raw, n * sizeof *raw) != n * sizeof *raw) n = 0;
+  p.end();
+  for (phoneCount = 0; phoneCount < int(n); phoneCount++) phones[phoneCount] = NimBLEAddress(raw[phoneCount]);
+}
+
+bool ble_hid_trusted(int handle) {
+  ble_gap_conn_desc link;
+  if (handle < 0 || ble_gap_conn_find(handle, &link) != 0 || link.our_ota_addr.type != BLE_ADDR_PUBLIC ||
+      !link.sec_state.bonded || !link.sec_state.encrypted) return false;
+  if (phoneCount && !isPhone(NimBLEAddress(link.peer_id_addr))) return false;
+  for (const auto &phone : trustedPhone) if (phone.load() == handle) return true;
+  return false;
+}
+
+// Records the slot's central as a phone once its app subscription and its encryption are both in (either may come
+// first). A central that is no phone loses the target to it: dropped, the target passes on in onDisconnect.
+static void notePhone(int slot) {
+  int h = peers[slot];
+  ble_gap_conn_desc d;
+  if (h < 0 || !(subscribed[slot][CH_REPLY] || subscribed[slot][CH_STATUS]) || ble_gap_conn_find(h, &d) != 0 ||
+      d.our_ota_addr.type != BLE_ADDR_PUBLIC || !d.sec_state.bonded || !d.sec_state.encrypted) return;
+  NimBLEAddress a(d.peer_id_addr);
+  if (isPhone(a)) return;
+  if (phoneCount == 8) memmove(phones, phones + 1, --phoneCount * sizeof *phones);  // the oldest goes
+  phones[phoneCount++] = a;
+  savePhones();
+  board_log("ble: conn %d: the app's phone (%d known), the keyboard target from now on", h, phoneCount);
+  int owner = BleHidTarget::peer(ble_hid_session());
+  if (owner >= 0 && owner != h && !ble_hid_trusted(owner)) {
+    board_log("ble: conn %d: keyboard target that is no phone, dropped", owner);
+    server->disconnect(owner);
+  }
+  ble_hid_claim(h, hidSubscribed[slot]);
+}
+
+void ble_hid_subscribe(uint16_t handle, bool on) {
+  int slot = on ? slotFor(handle) : slotOf(handle);
+  if (slot < 0) return;
+  hidSubscribed[slot] = on;
+  if (on) ble_hid_claim(handle, true);
+  else ble_hid_disconnected(handle);
+}
+#endif
 
 static int peerCount() {
   int n = 0;
@@ -145,6 +256,12 @@ static bool anySubscribed(int ch) {
 }
 
 static void advertise();
+
+// The identity a link came in on: our own address on it is the CLI's random one, or the public one.
+static bool viaCli(int h) {
+  ble_gap_conn_desc d;
+  return h >= 0 && ble_gap_conn_find(h, &d) == 0 && d.our_ota_addr.type == BLE_ADDR_RANDOM;
+}
 
 static void logConn(const char *what, NimBLEConnInfo &ci) {
   BLE_LOG("%s conn %u: interval %.2f ms, latency %u, timeout %u ms, mtu %u, %s\n", what, ci.getConnHandle(),
@@ -171,9 +288,18 @@ class ServerCb : public NimBLEServerCallbacks {
   void onDisconnect(NimBLEServer *s, NimBLEConnInfo &ci, int reason) override {
     int i = slotOf(ci.getConnHandle());
     if (i >= 0) {
+#ifdef HID_TRANSPORT_BLE
+      trustedPhone[i] = -1;
+      hidSubscribed[i] = false;
+      ble_hid_disconnected(ci.getConnHandle());
+#endif
       for (int c = 0; c < CH_COUNT; c++) subscribed[i][c] = false;
       peers[i] = -1;
       cli_reset(i);
+#ifdef HID_TRANSPORT_BLE
+      for (int j = 0; j < MAX_PEERS; j++)  // the target passes to a phone still subscribed to it
+        if (peers[j] >= 0 && hidSubscribed[j]) ble_hid_claim(peers[j], true);
+#endif
     }
     BLE_LOG("disconnect conn %u, reason 0x%x\n", ci.getConnHandle(), reason);
     advertise();
@@ -187,26 +313,72 @@ class ServerCb : public NimBLEServerCallbacks {
     logConn("security", ci);
     if (!ci.isEncrypted()) return;
     NimBLEAddress a = ci.getIdAddress();
-    if (isKnown(a)) return;
-    if (millis() - pairOpened < PAIR_WINDOW_MS && knownCount < 8) { known[knownCount++] = a; return; }
-    BLE_LOG("conn %u: new phone outside the pairing window, refused\n", ci.getConnHandle());
-    NimBLEDevice::deleteBond(a);
-    server->disconnect(ci.getConnHandle());
+    if (!isKnown(a)) {
+      if (millis() - pairOpened >= PAIR_WINDOW_MS || knownCount >= 8) {
+        BLE_LOG("conn %u: new phone outside the pairing window, refused\n", ci.getConnHandle());
+        NimBLEDevice::deleteBond(a);
+        server->disconnect(ci.getConnHandle());
+        return;
+      }
+      known[knownCount++] = a;
+    }
+#ifdef HID_DUAL
+    // First boot in a new input mode: the HID service at the end of the table came or went. Tell the bonded
+    // phone to read the table again (the app's own services keep their handles: they come first).
+    if (hid_mode_changed()) {
+      board_log("ble: conn %u: input mode changed, service-changed indication", ci.getConnHandle());
+      server->sendServiceChangedIndication();
+      hid_mode_told();  // once: every reconnect re-sending it made iOS drop the cached services again
+    }
+#endif
+#ifdef HID_TRANSPORT_BLE
+    // A restored subscription can arrive before encryption. Bind the trusted phone only after both.
+    int slot = hid_ble() ? slotFor(ci.getConnHandle()) : -1;
+    if (slot >= 0) {
+      trustedPhone[slot] = ci.getConnHandle();
+      notePhone(slot);
+      ble_hid_claim(ci.getConnHandle(), hidSubscribed[slot]);
+    }
+#endif
   }
 };
 
 class CharCb : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic *c, NimBLEConnInfo &ci) override {
     const NimBLEAttValue &raw = c->getValue();
-    if (c == cliIn || c == cliInNR) { cli_on_frame(slotFor(ci.getConnHandle()), raw.data(), raw.length()); return; }
+    if (c == cliIn || c == cliInNR) {
+      // A computer's frame (pair, hello, a command): its ATT response and our answer go before video. The handshake
+      // answers from this task, outside the reply queue, so it holds video off itself; a starved HELLO dropped the
+      // link after 15 s (2026-11-30).
+      lastCmdMs = millis();
+      ctrlPending++;
+      cli_on_frame(slotFor(ci.getConnHandle()), raw.data(), raw.length());
+      ctrlPending--;
+      return;
+    }
     String v(raw.c_str(), raw.length());
     if (!ci.isEncrypted()) return;
+#ifdef HID_TRANSPORT_BLE
+    if (hid_ble() && !ble_hid_allows(ci.getConnHandle())) return;
+#endif
     if (c == netChar) { net_request(v); return; }
     v.trim();
     if (appWorks(v)) appSeenMs = millis() | 1;
     ble_push_cmd(FROM_APP, v.c_str(), v.length());
   }
   void onRead(NimBLECharacteristic *c, NimBLEConnInfo &ci) override {
+#ifdef HID_TRANSPORT_BLE
+    if (hid_ble() && !ble_hid_allows(ci.getConnHandle())) {
+      c->setValue("{}");
+      return;
+    }
+    if (c == chars[CH_STATUS]) {
+      xSemaphoreTake(statusLock, portMAX_DELAY);
+      c->setValue(reinterpret_cast<const uint8_t *>(statusText.s), statusText.len);
+      xSemaphoreGive(statusLock);
+      return;
+    }
+#endif
     if (c != netChar) return;
     String j = net_json();
     c->setValue((const uint8_t *)j.c_str(), j.length());
@@ -214,6 +386,9 @@ class CharCb : public NimBLECharacteristicCallbacks {
   void onSubscribe(NimBLECharacteristic *c, NimBLEConnInfo &ci, uint16_t sub) override {
     int i = indexOf(c), p = sub & 1 ? slotFor(ci.getConnHandle()) : slotOf(ci.getConnHandle());
     if (i >= 0 && p >= 0) subscribed[p][i] = sub & 1;
+#ifdef HID_TRANSPORT_BLE
+    if (hid_ble() && p >= 0 && (sub & 1) && (i == CH_REPLY || i == CH_STATUS)) notePhone(p);
+#endif
     BLE_LOG("conn %u: %s %s\n", ci.getConnHandle(), sub & 1 ? "subscribed" : "unsubscribed",
             i == CH_REPLY ? "reply" : i == CH_STATUS ? "status" : i == CH_VIDEO ? "video" : "cli");
   }
@@ -221,22 +396,70 @@ class CharCb : public NimBLECharacteristicCallbacks {
 
 static CharCb charCb;
 
-#if DEBUG_SERIAL
-static int onGap(ble_gap_event *e, void *) {  // NimBLEServerCallbacks has no data-length event
+#ifdef HID_TRANSPORT_BLE
+// A computer on the CLI identity must never see the keyboard service. macOS asks its user to pair with any HID
+// service it finds ("Connection Request from: Manina04"), even with nothing encrypted to read: the web Playground's
+// link waited on that dialog and dropped (no answer in 30 s), and a click on Connect bonded the Mac as a keyboard
+// (2026-11-30). The GATT table is one for both identities, so each request on a CLI-identity link runs with the HID
+// service hidden; the host task handles one ATT request at a time, so the phone's link never sees it hidden.
+static ble_l2cap_rx_fn *attRx;  // NimBLE's own ATT receive, the same for every link
+
+static int cliAttRx(ble_l2cap_chan *chan) {
+  uint16_t svc = hid_ble() ? ble_hid_service_handle() : 0;
+  if (svc) ble_gatts_svc_set_visibility(svc, 0);
+  int rc = attRx(chan);
+  if (svc) ble_gatts_svc_set_visibility(svc, 1);
+  return rc;
+}
+
+static void hideHidFrom(uint16_t h) {
+  ble_hs_lock();
+  ble_hs_conn *conn = ble_hs_conn_find(h);
+  ble_l2cap_chan *chan = conn ? ble_hs_conn_chan_find_by_scid(conn, BLE_L2CAP_CID_ATT) : nullptr;
+  if (chan && chan->rx_fn != cliAttRx) {
+    attRx = chan->rx_fn;
+    chan->rx_fn = cliAttRx;
+  }
+  ble_hs_unlock();
+}
+#endif
+
+static bool viaCli(int h);
+
+static int onGap(ble_gap_event *e, void *) {
+#ifdef HID_TRANSPORT_BLE
+  // Before the link's first ATT request: the connect event comes ahead of its data, on the same host task.
+  if (e->type == BLE_GAP_EVENT_CONNECT && e->connect.status == 0 && viaCli(e->connect.conn_handle))
+    hideHidFrom(e->connect.conn_handle);
+#endif
+#if DEBUG_SERIAL  // NimBLEServerCallbacks has no data-length, encryption-status or raw subscribe event
   if (e->type == BLE_GAP_EVENT_DATA_LEN_CHG)
     BLE_LOG("data length tx %u B / %u us, rx %u B / %u us\n", e->data_len_chg.max_tx_octets,
             e->data_len_chg.max_tx_time, e->data_len_chg.max_rx_octets, e->data_len_chg.max_rx_time);
+  if (e->type == BLE_GAP_EVENT_ENC_CHANGE) BLE_LOG("conn %u: enc change status %d\n", e->enc_change.conn_handle, e->enc_change.status);
+  if (e->type == BLE_GAP_EVENT_SUBSCRIBE)
+    BLE_LOG("conn %u: subscribe attr %u notify %d reason %d\n", e->subscribe.conn_handle, e->subscribe.attr_handle,
+            e->subscribe.cur_notify, e->subscribe.reason);
+  if (e->type == BLE_GAP_EVENT_REPEAT_PAIRING) BLE_LOG("conn %u: repeat pairing\n", e->repeat_pairing.conn_handle);
+#endif
   return 0;
 }
-#endif
 
 extern "C" uint16_t ble_hs_hci_avail_pkts;  // free controller ACL buffers (NimBLE host, ble_hs_hci.c)
 static uint16_t ctrlMax;                     // the controller's total, read at boot with no links up
 
+// A computer linked on the CLI's identity whose session is not up yet: its setup (MTU, subscribe, PAIR/HELLO and
+// their ATT responses) is on the air, so video keeps to its small share until the handshake is done.
+static bool computerLinking() {
+  for (int i = 0; i < MAX_PEERS; i++)
+    if (peers[i] >= 0 && viaCli(peers[i]) && !cli_authed(i)) return true;
+  return false;
+}
+
 // Room for a video notify of n bytes in the controller: its ACL fragments plus those already in flight.
 static bool ctrlRoom(size_t n) {
   if (ble_hs_hci_avail_pkts > ctrlMax) ctrlMax = ble_hs_hci_avail_pkts;
-  bool cmds = millis() - lastCmdMs < CMD_ACTIVE_MS;
+  bool cmds = millis() - lastCmdMs < CMD_ACTIVE_MS || computerLinking();
   int frags = (int)((n + 3 + 4 + 250) / 251), limit = cmds && VIDEO_CTRL_PKTS < ctrlMax ? VIDEO_CTRL_PKTS : ctrlMax;
   return ctrlMax - ble_hs_hci_avail_pkts + frags <= (frags > limit ? frags : limit);
 }
@@ -252,11 +475,19 @@ static bool notifyOne(int slot, int ch, const uint8_t *p, size_t n, uint32_t sta
   for (;;) {
     int h = peers[slot];
     // CLI frames are sealed (cli_link.cpp) and go to the CLI's own plain link; everything else needs encryption
-    if (h < 0 || !subscribed[slot][ch] || (ch != CH_CLI && !encrypted(h))) return false;
+    if (h < 0 || !subscribed[slot][ch]) return false;
+    if (ch != CH_CLI && !appLink(h)) return false;
     if (!(video && (ctrlPending > 0 || !ctrlRoom(n))) && os_msys_num_free() >= need) {
       os_mbuf *om = ble_hs_mbuf_from_flat(p, n);
       int rc = om ? ble_gatts_notify_custom(h, chars[ch]->getHandle(), om) : BLE_HS_ENOMEM;  // om consumed
-      if (rc == 0) return true;
+      if (rc == 0) {
+        uint32_t waited = millis() - start;
+        if (waited) {
+          notifyWaits++;
+          if (waited > maxNotifyWait) maxNotifyWait = waited;
+        }
+        return true;
+      }
       if (rc != BLE_HS_ENOMEM) {
         BLE_LOG("notify ch %d conn %d failed rc=%d\n", ch, h, rc);
         return false;
@@ -280,6 +511,7 @@ static bool notifyRaw(int ch, const uint8_t *p, size_t n, uint32_t timeout_ms) {
 
 static void sendText(int ch, const Text &t, uint32_t timeout_ms) {
   size_t room = ble_mtu() - 3;
+  if (ch == CH_STATUS && t.len > room) return;  // If the MTU shrank, wait for the next complete status.
   if (!notifyRaw(ch, (const uint8_t *)t.s, t.len < room ? t.len : room, timeout_ms) && ch == CH_REPLY &&
       anySubscribed(CH_REPLY)) {
     replyDrops++;
@@ -287,19 +519,33 @@ static void sendText(int ch, const Text &t, uint32_t timeout_ms) {
   }
 }
 
-// A plain link that is neither the app (it encrypts within a second) nor a CLI session: a stranger holding a slot.
-// Not within the pairing window: the app's first link stays plain while iOS shows its pairing dialog.
-static void dropIdlePlainLinks() {
-  if (ble_pair_window_open()) return;
+static PeerLink peerLink(int i) {
+  int h = peers[i];
+  if (h < 0) return {};
+  bool job = cli_known(i) ||
+             (encrypted(h) && (subscribed[i][CH_REPLY] || subscribed[i][CH_STATUS] || subscribed[i][CH_VIDEO]));
+#ifdef HID_TRANSPORT_BLE
+  job = job || (hid_ble() && BleHidTarget::peer(ble_hid_session()) == h && ble_hid_trusted(h));  // a phone's keyboard
+#endif
+  bool fresh = millis() - connAt[i] <= PLAIN_GRACE_MS || (!encrypted(h) && ble_pair_window_open());
+  return {true, viaCli(h), job, fresh};
+}
+
+// A link with no job past its grace holds a slot for nothing (ble_slots.h): drop it. In the board log, since the
+// churn it causes (macOS reconnects) looks like a flapping radio from outside.
+static void dropIdleLinks() {
   for (int i = 0; i < MAX_PEERS; i++) {
     int h = peers[i];
-    if (h >= 0 && !encrypted(h) && !cli_known(i) && millis() - connAt[i] > PLAIN_GRACE_MS) {
-      BLE_LOG("conn %d: plain and idle for %lu s, dropped\n", h, PLAIN_GRACE_MS / 1000);
-      connAt[i] = millis();  // once
-      server->disconnect(h);
-    }
+    if (!ble_slot_idle(peerLink(i))) continue;
+    board_log("ble: conn %d: %s link with no job for %lu s (not the app, the phone's keyboard or a CLI), dropped", h,
+              encrypted(h) ? "encrypted" : "plain", (unsigned long)(PLAIN_GRACE_MS / 1000));
+    connAt[i] = millis();  // once
+    server->disconnect(h);
   }
 }
+
+static TaskHandle_t txHandle;
+unsigned ble_tx_stack_left() { return txHandle ? (unsigned)uxTaskGetStackHighWaterMark(txHandle) : 0; }
 
 static void txTask(void *) {
   static Text t;
@@ -327,13 +573,13 @@ static void txTask(void *) {
     }
     if (cliDue) {
       xSemaphoreTake(statusLock, portMAX_DELAY);
-      t = cliStatus;
+      String sending(std::move(cliStatus));
       cliStatusDirty = false;
       xSemaphoreGive(statusLock);
-      cli_send_ctrl('s', t.s, t.len, STATUS_TIMEOUT_MS);
+      cli_send_ctrl('s', sending.c_str(), sending.length(), STATUS_TIMEOUT_MS);
       ctrlPending--;
     }
-    dropIdlePlainLinks();
+    dropIdleLinks();
     advertise();  // with nobody connected, the identities take turns
   }
 }
@@ -344,24 +590,16 @@ static void toText(Text &t, const String &s) {
 }
 
 static NimBLEAdvertisementData appAdv, cliAdv;
+#ifdef HID_TRANSPORT_BLE
+static NimBLEAdvertisementData appScan, cliScan;
+#endif
 static SemaphoreHandle_t advLock;
 static AdvId advNow = ADV_NONE;
 
-// The identity a link came in on: our own address on it is the CLI's random one, or the public one.
-static bool viaCli(int h) {
-  ble_gap_conn_desc d;
-  return h >= 0 && ble_gap_conn_find(h, &d) == 0 && d.our_ota_addr.type == BLE_ADDR_RANDOM;
-}
-
 static AdvId wantedAdv() {
-  if (peerCount() >= MAX_PEERS) return ADV_NONE;
-  bool app = false, cli = false;
-  for (int i = 0; i < MAX_PEERS; i++)
-    if (peers[i] >= 0) (viaCli(peers[i]) ? cli : app) = true;
-  if (app && cli) return ADV_NONE;
-  if (app) return ADV_CLI;  // the CLI still learns the app holds the board (owner app, busy)
-  if (cli) return ADV_APP;  // the app can always come and take over
-  return millis() % ADV_CYCLE_MS < ADV_CLI_MS ? ADV_CLI : ADV_APP;
+  PeerLink p[MAX_PEERS];
+  for (int i = 0; i < MAX_PEERS; i++) p[i] = peerLink(i);
+  return ble_wanted_adv(p, MAX_PEERS, millis() % ADV_CYCLE_MS < ADV_CLI_MS);
 }
 
 // Brings advertising to the identity wanted now; a connection ends it, so this also restarts it.
@@ -374,7 +612,11 @@ static void advertise() {
     if (active) adv->stop();
     advNow = ADV_NONE;
     if (want != ADV_NONE && NimBLEDevice::setOwnAddrType(want == ADV_CLI ? BLE_OWN_ADDR_RANDOM : BLE_OWN_ADDR_PUBLIC) &&
-        adv->setAdvertisementData(want == ADV_CLI ? cliAdv : appAdv) && adv->start())
+        adv->setAdvertisementData(want == ADV_CLI ? cliAdv : appAdv) &&
+#ifdef HID_TRANSPORT_BLE
+        (!hid_ble() || adv->setScanResponseData(want == ADV_CLI ? cliScan : appScan)) &&
+#endif
+        adv->start())
       advNow = want;
   }
   xSemaphoreGive(advLock);
@@ -383,13 +625,34 @@ static void advertise() {
 static void setUpAdvertising(const std::string &name) {
   for (auto *d : {&appAdv, &cliAdv}) d->setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
   appAdv.setCompleteServices(NimBLEUUID(UUID("0000")));
+#ifdef HID_TRANSPORT_BLE
+  // Advertise HID on the stable app identity; keep the CLI on its own random address.
+  // USB mode (--dual-hid) shows no HID at all: a phone that pairs a Bluetooth keyboard hides its own.
+  if (hid_ble()) {
+    appAdv.addServiceUUID(NimBLEUUID(uint16_t(0x1812)));
+    appAdv.addServiceUUID(NimBLEUUID(uint16_t(0x180f)));
+    appAdv.setAppearance(0x03c2);
+  }
+#endif
   cliAdv.setCompleteServices(NimBLEUUID(UUID("0010")));
-  NimBLEAdvertisementData scan;
-  scan.setName(name);
-  NimBLEDevice::getAdvertising()->setScanResponseData(scan);
-  uint8_t a[6];
-  esp_fill_random(a, sizeof a);
-  a[5] |= 0xC0;  // random static: top two bits set (NimBLE addresses are little-endian)
+#ifdef HID_TRANSPORT_BLE
+  if (hid_ble()) {
+    // iOS lists devices by name; keep the board's four-digit suffix for CLI selection.
+    appScan.setName(name);
+    cliScan.setName("CLI " + name);
+  } else
+#endif
+  {
+    NimBLEAdvertisementData scan;
+    scan.setName(name);
+    NimBLEDevice::getAdvertising()->setScanResponseData(scan);
+  }
+  // The same random static address every boot, derived from the board's Bluetooth MAC: a new one per boot left
+  // Macs and Chrome listing the board once per restart under the same name. XOR keeps it apart from the public one.
+  uint8_t mac[6], a[6];
+  esp_read_mac(mac, ESP_MAC_BT);
+  for (int i = 0; i < 6; i++) a[i] = mac[5 - i] ^ 0xA5;  // NimBLE addresses are little-endian
+  a[5] |= 0xC0;  // random static: top two bits set
   if (!NimBLEDevice::setOwnAddr(a)) board_log("ble: no random address for the CLI");
 }
 
@@ -404,7 +667,7 @@ static QueueHandle_t psramQueue(UBaseType_t n, UBaseType_t size) {
 }
 
 void ble_begin(const String &name) {
-  cmdQueue = psramQueue(6, CMD_MAX);
+  cmdQueue = psramQueue(6, sizeof(Command));
   replyQueue = psramQueue(8, sizeof(Text));
   statusLock = xSemaphoreCreateMutex();
   NimBLEDevice::init(name.c_str());
@@ -415,11 +678,12 @@ void ble_begin(const String &name) {
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
   NimBLEDevice::setSecurityInitKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
   NimBLEDevice::setSecurityRespKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
-#if DEBUG_SERIAL
   NimBLEDevice::setCustomGapHandler(onGap);
-#endif
 
   for (int i = 0; i < NimBLEDevice::getNumBonds() && knownCount < 8; i++) known[knownCount++] = NimBLEDevice::getBondedAddress(i);
+#ifdef HID_TRANSPORT_BLE
+  loadPhones();
+#endif
 
   server = NimBLEDevice::createServer();
   server->setCallbacks(new ServerCb());
@@ -443,12 +707,17 @@ void ble_begin(const String &name) {
   cmd->setCallbacks(&charCb);
   netChar->setCallbacks(&charCb);
   for (auto *c : chars) c->setCallbacks(&charCb);
+#ifdef HID_TRANSPORT_BLE
+  if (hid_ble()) ble_hid_begin(server);  // last, so the app's own services keep their handles in either mode
+#endif
   server->start();
 
   advLock = xSemaphoreCreateMutex();
   setUpAdvertising(name.c_str());
   advertise();
-  xTaskCreatePinnedToCore(txTask, "ble_tx", 3072, NULL, 3, NULL, 1);
+  // 3072 overflowed (0.2.14 crash: board_log's two line buffers + vsnprintf + NimBLE's printf, under heap poisoning
+  // the next malloc found the trampled block). `txs` in the CLI status shows what is left.
+  xTaskCreatePinnedToCore(txTask, "ble_tx", 6144, NULL, 3, &txHandle, 1);
   ctrlMax = ble_hs_hci_avail_pkts;
   board_log("ble: %s, msys %d x %d (%d free), acl rx %d, controller acl tx %u, mtu %d, coc %d x %d\n",
                 NimBLEDevice::getVersion(), os_msys_count(), MYNEWT_VAL(MSYS_1_BLOCK_SIZE), os_msys_num_free(),
@@ -460,34 +729,44 @@ bool ble_connected() { return peerCount() > 0; }
 
 bool ble_app_connected() {
   for (int i = 0; i < MAX_PEERS; i++)
-    if (encrypted(peers[i])) return true;
+    if (appLink(peers[i])) return true;
   return false;
 }
 
 bool ble_app_active() { return appSeenMs && millis() - appSeenMs < APP_IDLE_MS && ble_app_connected(); }
 
-// A queued command: [origin][4 bytes: millis() when it came in][text]. The receive time goes with it so a slow
-// reply can say where its time went (2026-11-18: commands took 0.6-2.2 s for 20 s at a run's start, cause unknown).
-static const size_t CMD_HEAD = 5;
-
+// The receive time goes with a queued command so a slow reply can say where its time went
+// (2026-11-18: commands took 0.6-2.2 s for 20 s at a run's start, cause unknown).
 void ble_push_cmd(char origin, const char *line, size_t n) {
-  char buf[CMD_MAX] = {origin};
+  Command cmd{};
+  cmd.origin = origin;
+#ifdef HID_TRANSPORT_BLE
+  cmd.hidSession = ble_hid_session();
+#endif
   if (!n) return;
-  uint32_t now = millis();
-  memcpy(buf + 1, &now, 4);
-  memcpy(buf + CMD_HEAD, line, n < CMD_MAX - CMD_HEAD - 1 ? n : CMD_MAX - CMD_HEAD - 1);
+  cmd.recv = millis();
+  memcpy(cmd.line, line, n < sizeof(cmd.line) - 1 ? n : sizeof(cmd.line) - 1);
   lastCmdMs = millis();
-  xQueueSend(cmdQueue, buf, 0);  // full queue: the sender times out and retries
+  xQueueSend(cmdQueue, &cmd, 0);  // full queue: the sender times out and retries
 }
 
 static uint32_t replyRecv, replyQueued, replyRan;  // set by the loop for the reply it is about to queue
+#ifdef HID_TRANSPORT_BLE
+static bool popStale;  // the last popped command was queued for an earlier HID session (loop task only)
+bool ble_cmd_stale() { return popStale; }
+#endif
 
 bool ble_pop_cmd(String &line, char &origin, uint32_t wait_ms, uint32_t *recv) {
-  char buf[CMD_MAX];
-  if (xQueueReceive(cmdQueue, buf, pdMS_TO_TICKS(wait_ms)) != pdTRUE) return false;
-  origin = buf[0];
-  if (recv) memcpy(recv, buf + 1, 4);
-  line = buf + CMD_HEAD;
+  Command cmd;
+  if (xQueueReceive(cmdQueue, &cmd, pdMS_TO_TICKS(wait_ms)) != pdTRUE) return false;
+#ifdef HID_TRANSPORT_BLE
+  // Still run it and answer: only HID input refuses a stale session (drive()), so status, netinfo and CLI
+  // commands queued while the phone (re)subscribed are not dropped without a reply.
+  popStale = !ble_hid_command_begin(cmd.hidSession);
+#endif
+  origin = cmd.origin;
+  if (recv) *recv = cmd.recv;
+  line = cmd.line;
   return true;
 }
 
@@ -507,27 +786,40 @@ void ble_reply(const String &line, char dest) {
   }
 }
 
-void ble_cli_status(const String &full, const String &compact) {
+void ble_cli_status(String full, String compact) {
   int slot = cli_slot();
   if (slot < 0) return;
-  // TCP has a larger MTU than the shared text queue. Queue a complete JSON document.
-  const bool fullFits = full.length() <= TEXT_MAX && full.length() + 1 + CLI_OVERHEAD + 3 <= cli_mtu();
-  const String &s = fullFits ? full : compact;
+  const size_t room = cli_ctrl_room(cli_mtu());
+  String &s = full.length() <= room ? full : compact;
+  if (!s.length() || s.length() > room) return;
   xSemaphoreTake(statusLock, portMAX_DELAY);
-  toText(cliStatus, s);
+  cliStatus = std::move(s);
   if (!cliStatusDirty) ctrlPending++;
   cliStatusDirty = true;
   xSemaphoreGive(statusLock);
 }
 
 void ble_status(const String &json) {
+#ifndef HID_TRANSPORT_BLE
   chars[CH_STATUS]->setValue((const uint8_t *)json.c_str(), json.length());  // also served on read
-  if (!anySubscribed(CH_STATUS)) return;
+#endif
   xSemaphoreTake(statusLock, portMAX_DELAY);
   toText(statusText, json);
+  if (!anySubscribed(CH_STATUS)) { xSemaphoreGive(statusLock); return; }
   if (!statusDirty) ctrlPending++;
   statusDirty = true;
   xSemaphoreGive(statusLock);
+}
+
+bool ble_app_video_yields() {
+  PeerLink p[MAX_PEERS];
+  for (int i = 0; i < MAX_PEERS; i++) p[i] = peerLink(i);
+  bool yields = ble_video_yields(ble_app_active(), p, MAX_PEERS);
+  static bool was;  // the video task is the only caller
+  if (yields != was) board_log(yields ? "ble: app idle and a computer linked: the app's BLE video paused"
+                                      : "ble: the app's BLE video resumed");
+  was = yields;
+  return yields;
 }
 
 size_t ble_video_room() { return anySubscribed(CH_VIDEO) ? ble_mtu() - 3 - 3 : 0; }
@@ -537,6 +829,8 @@ bool ble_video_send(const uint8_t *p, size_t n) {
     drops++;
     return false;
   }
+  videoNotifies++;
+  videoBytes += n;
   uint32_t now = millis();
   winBytes += n;
   if (now - winStart >= 1000) {
@@ -556,7 +850,7 @@ uint16_t ble_mtu() {  // the smallest app peer's, so one notify fits every one o
   uint16_t mtu = 0;
   for (int i = 0; i < MAX_PEERS; i++) {
     int h = peers[i];
-    uint16_t m = encrypted(h) ? server->getPeerMTU(h) : 0;
+    uint16_t m = appLink(h) ? server->getPeerMTU(h) : 0;
     if (m && (!mtu || m < mtu)) mtu = m;
   }
   return mtu ? mtu : 23;
@@ -569,8 +863,31 @@ uint8_t ble_phy() {
   return tx == BLE_GAP_LE_PHY_2M ? 2 : 1;
 }
 
+BleDiag ble_diag() {
+  return {videoNotifies, videoBytes, notifyWaits, maxNotifyWait.exchange(0)};
+}
+
+bool ble_app_conn(uint16_t *interval, uint16_t *latency, uint16_t *timeout) {
+  for (int i = 0; i < MAX_PEERS; i++) {
+    int h = peers[i];
+    ble_gap_conn_desc d;
+    if (appLink(h) && ble_gap_conn_find(h, &d) == 0) {
+      *interval = d.conn_itvl;
+      *latency = d.conn_latency;
+      *timeout = d.supervision_timeout;
+      return true;
+    }
+  }
+  return false;
+}
+
 void ble_unpair() {
   for (int i = 0; i < 100 && ctrlPending > 0; i++) vTaskDelay(pdMS_TO_TICKS(10));  // let the `ok` go out
+#ifdef HID_TRANSPORT_BLE
+  for (auto &phone : trustedPhone) phone = -1;
+  phoneCount = 0;
+  savePhones();
+#endif
   NimBLEDevice::deleteAllBonds();  // unpairs each bond (also drops it from the controller's resolving list)
   ble_store_clear();               // and any CCCD/peer records left in NVS
   cli_forget_all();                // and paired computers
@@ -584,6 +901,17 @@ void ble_unpair() {
 
 // Hooks for cli_link.cpp.
 bool ble_pair_window_open() { return millis() - pairOpened < PAIR_WINDOW_MS; }
+// A board on its own battery is rarely just powered on when a phone comes to pair (Henry 2026-11-21): open it again.
+void ble_pair_open() {
+  pairOpened = millis();
+  board_log("ble: pairing window open for %lu s", PAIR_WINDOW_MS / 1000);
+}
+// Yellow on the pairing page (Henry 2026-11-22): the window shuts now; bonded phones still reconnect.
+void ble_pair_close() {
+  pairOpened = millis() - PAIR_WINDOW_MS;
+  board_log("ble: pairing window closed");
+}
+uint32_t ble_pair_left_ms() { return ble_pair_window_open() ? PAIR_WINDOW_MS - (millis() - pairOpened) : 0; }
 
 uint16_t ble_cli_mtu(int slot) {
   int h = slot >= 0 && slot < MAX_PEERS ? peers[slot] : -1;

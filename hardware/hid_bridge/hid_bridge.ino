@@ -4,7 +4,8 @@
 //
 // HID commands (unchanged from the old TCP protocol, the board answers "ok" or "err <why>"):
 //   ping | pace | home | move <dx> <dy> [speed] | press | release | click
-//   abs <x> <y> [step] (flash.sh --abs builds: 0-32767 across the screen; `home` and `move` still work)
+//   abs <x> <y> [step] (the absolute mouse: `ptrmode abs` on the default image, either mode, or a flash.sh --abs
+//   build; 0-32767 across the screen; `home` and `move` still work)
 //   scroll <v> <h> | type <ascii text> | key <combo, e.g. cmd+h, enter>
 //   homescreen (the consumer-control Home key, "AC Home": iOS goes to the Home Screen, like a keyboard's home key)
 
@@ -24,6 +25,7 @@
 #include "video_link.h"
 #include "cli_link.h"
 #include "cli_tcp.h"
+#include "cli_usb.h"
 #include "wifi_video.h"
 #include "ota.h"
 #include "version.h"
@@ -36,6 +38,19 @@
 #include "src/cli/cli_proto.h"
 #include "logbuf.h"
 #include "photo_link.h"
+#include "diag.h"
+#include "board_support.h"
+#include "hid_mode.h"
+#include <Preferences.h>
+#ifdef HID_TRANSPORT_BLE
+#include "ble_hid.h"
+#endif
+#ifdef HID_DUAL
+#include "hid_dual.h"
+#endif
+#ifdef M5_STOPWATCH
+#include "stopwatch_ui.h"
+#endif
 
 const int STEP = 10;      // pointer speed per report while moving (any direction, see pace.h)
 const int ABS_STEP = 245;      // of 32767, per STEP_MS while dragging with `abs`: the relative mouse's speed
@@ -48,6 +63,15 @@ const int HOME_REPORTS = 25;  // per axis
 
 const int WATCHDOG_MS = 8000;  // a hung loop (e.g. blocked USB) reboots the board instead of staying offline
 
+#if defined(HID_DUAL)
+DualMouse mouse;  // USB or BLE, by this boot's mode (hid_dual.h)
+DualKeyboard keyboard;
+DualConsumer consumer;
+#elif defined(HID_TRANSPORT_BLE)
+BleHidMouse mouse;
+BleHidKeyboard keyboard;
+BleHidConsumer consumer;
+#else
 #if ABS_POINTER
 AbsMouse mouse;  // flash.sh --abs: same calls as USBHIDMouse, plus `abs`
 #else
@@ -55,8 +79,46 @@ USBHIDMouse mouse;
 #endif
 USBHIDKeyboard keyboard;
 USBHIDConsumerControl consumer;
+#endif
 const uint16_t AC_HOME = 0x0223;  // HID consumer page: AC Home
+// The pointer is the absolute mouse now: `abs` works, `move` is emulated on it, the status says "abs":1.
+#if ABS_POINTER
+static bool absPointer() { return true; }
+#elif defined(HID_DUAL)
+static bool absPointer() { return hid_abs(); }  // `ptrmode abs`, either mode
+#else
+static bool absPointer() { return false; }
+#endif
+// Homing over BLE: iPadOS opens Notification Center when the pointer keeps pushing up at the top edge with an app
+// in front. BLE takes a report about every 14 ms whatever the gap, so the USB build's 25 reports up (~50 ms at
+// 2 ms) became ~350 ms and opened it every time (iPad Air M3, 2026-11-20, in the app during calibration). Measured
+// there: 5 reports up reach the top from the bottom edge (landscape), 18 from near the top did not open it, 25 did.
+// 10 leaves room for portrait; the app tunes it per iPad (`home MS UP`). The gap stays short; the link sets the pace.
+static int homeReportMs() { return hid_ble() ? 4 : 2; }
+static int homeUpReports() { return hid_ble() ? 10 : HOME_REPORTS; }
+static uint32_t restartAt;  // `hidmode`: restart once the reply is out (0: none)
 static String receiverName = BOARD_NAME_TEXT;
+
+// The name a board was flashed with (`flash.sh --name`) is kept in NVS ("board"/"name"), so an image built
+// without one keeps it after a restart: an OTA update to a release image, or a rollback to the image before.
+// An image with a name of its own takes it and keeps it; flash.sh without --name over the wire
+// (BOARD_NAME_RESET) goes back to the default; any other image without a name uses the kept one.
+static String boardName() {
+  Preferences p;
+  if (!p.begin("board", false)) return BOARD_NAME_TEXT;
+#if defined(BOARD_NAME)
+  if (!p.isKey("name") || p.getString("name") != BOARD_NAME_TEXT) p.putString("name", BOARD_NAME_TEXT);
+  String name = BOARD_NAME_TEXT;
+#elif BOARD_NAME_RESET
+  if (p.isKey("name")) p.remove("name");
+  String name = BOARD_NAME_TEXT;
+#else
+  String name = p.isKey("name") ? p.getString("name") : String();  // isKey: a missing key logs an NVS error
+  if (!name.length()) name = BOARD_NAME_TEXT;
+#endif
+  p.end();
+  return name;
+}
 
 void movePaced(long dx, long dy, int step = STEP) {
   pace_t p;
@@ -64,6 +126,10 @@ void movePaced(long dx, long dy, int step = STEP) {
   int sx, sy;
   while (pace_next(&p, &sx, &sy)) {
     mouse.move(sx, sy);
+#ifdef HID_TRANSPORT_BLE
+    if (!ble_hid_command_ok()) return;
+#endif
+    esp_task_wdt_reset();  // a long move (a bad calibration's `move 9799 36686`, ~29 s) reset the board at 8 s
     delay(STEP_MS);
   }
 }
@@ -88,7 +154,7 @@ uint8_t keyCode(const String &k) {
 bool pressCombo(String combo) {
   if (combo == "eject") {
     // iOS toggles the on-screen keyboard once per Consumer Control Eject press.
-    consumer.press(CONSUMER_CONTROL_EJECT);
+    consumer.press(HID_USAGE_CONSUMER_EJECT);
     delay(40);
     consumer.release();
     return true;
@@ -117,6 +183,9 @@ bool usbReady() {
 // `press_for MS`: the button goes up by itself after MS (a long press, or a press then moves: a drag), so a lost
 // `release` never leaves it held. 0: nothing pending.
 static uint32_t holdUntil;
+#ifdef HID_TRANSPORT_BLE
+static uint32_t holdSession;  // A timed release belongs to the phone that received the press.
+#endif
 const long HOLD_MAX_MS = 60000;
 
 String run(const String &line) {
@@ -127,14 +196,17 @@ String run(const String &line) {
   sscanf(arg.c_str(), "%ld %ld %ld", &a, &b, &c);
 
   if (cmd == "ping") return "ok";
-#if ABS_POINTER
-  if (cmd == "move" || cmd == "flick") {  // emulated on the absolute mouse; never further than across the screen
+#if ABS_POINTER || defined(HID_DUAL)
+  if (absPointer() && (cmd == "move" || cmd == "flick")) {  // emulated on the absolute mouse; never further than across the screen
     a = constrain(a, -AbsMouse::MAX_MOVE, AbsMouse::MAX_MOVE);
     b = constrain(b, -AbsMouse::MAX_MOVE, AbsMouse::MAX_MOVE);
   }
 #endif
   if (cmd == "pace") return "ok " + String(PACE_VERSION);  // how moves are paced: the app recalibrates on a change
-  if (!usbReady()) return "err phone usb asleep (unlock the phone)";
+#ifdef HID_TRANSPORT_BLE
+  if (hid_ble() && !ble_hid_ready()) return "err Bluetooth HID not paired";
+#endif
+  if (!hid_ble() && !usbReady()) return "err phone usb asleep (unlock the phone)";
   if (cmd == "reset") {
     if (arg.length()) return "err usage: reset";
     // Release held inputs in place so the user keeps the current page and text.
@@ -146,13 +218,25 @@ String run(const String &line) {
   }
   if (cmd == "home") {  // slam the pointer into the top-left corner: left first, then up along the left edge,
     // so it never rides the top edge from the right (that opened Control Center, 2026-11-06)
-    for (int i = 0; i < HOME_REPORTS; i++) { mouse.move(-127, 0); delay(2); }
-    for (int i = 0; i < HOME_REPORTS; i++) { mouse.move(0, -127); delay(2); }
+    // `home [MS [UP]]`: another report interval (1-30 ms) or number of reports up. The app tunes UP per iPad
+    // (Pointer.homeUp); UP 0 goes to the left edge only, and the app then moves up the measured way.
+    long gap = homeReportMs(), up = homeUpReports();
+    if (arg == "down") {  // `home down`: the bottom-left corner, left first, then down the left edge; a target low on the
+      // screen is a short move from there (the move's time grows with its length on Bluetooth, ~1.5 s across the screen)
+      for (int i = 0; i < HOME_REPORTS; i++) { mouse.move(-127, 0); delay(gap); }
+      for (int i = 0; i < up; i++) { mouse.move(0, 127); delay(gap); }
+      return "ok";
+    }
+    if (arg.length() && (sscanf(arg.c_str(), "%ld %ld", &gap, &up) < 1 || gap < 1 || gap > 30 || up < 0 || up > 60))
+      return "err usage: home [MS 1-30 [UP 0-60]]";
+    for (int i = 0; i < HOME_REPORTS; i++) { mouse.move(-127, 0); delay(gap); }
+    for (int i = 0; i < up; i++) { mouse.move(0, -127); delay(gap); }
     return "ok";
   }
   if (cmd == "move") { movePaced(a, b, constrain(c, 1, 40)); return "ok"; }  // c: speed per report (calibration)
-#if ABS_POINTER
-  if (cmd == "abs") {  // absolute position, 0-32767 across the screen; [step]: per report while dragging
+#if ABS_POINTER || defined(HID_DUAL)
+  // With the relative mouse it is unknown, as on a build without it: the app goes back to calibrating (Pointer)
+  if (cmd == "abs" && absPointer()) {  // absolute position, 0-32767 across the screen; [step]: per report while dragging
     if (mouse.held()) {
       // Lists need the glide (a jump is a flick, and they fly); system gestures need a flick: a glided home swipe
       // took ~1 s and opened the app switcher instead (2026-11-07). The app sends a big step for those.
@@ -168,6 +252,9 @@ String run(const String &line) {
   if (cmd == "press") { mouse.press(MOUSE_LEFT); holdUntil = 0; return "ok"; }
   if (cmd == "press_for") {  // cy41 #103: a held long press (a 30 s hold used to come up after 5 s)
     if (a < 1 || a > HOLD_MAX_MS) return "err usage: press_for MS (1-60000)";
+#ifdef HID_TRANSPORT_BLE
+    holdSession = ble_hid_session();
+#endif
     mouse.press(MOUSE_LEFT);
     holdUntil = millis() + a;
     if (!holdUntil) holdUntil = 1;
@@ -186,7 +273,14 @@ String run(const String &line) {
   if (cmd == "scroll") { mouse.move(0, 0, a, b); return "ok"; }
   if (cmd == "type") return typeText(arg);
   if (cmd == "key") return pressCombo(arg) ? "ok" : "err unknown key";
-  if (cmd == "homescreen") { consumer.press(AC_HOME); delay(40); consumer.release(); return "ok"; }
+  if (cmd == "homescreen") {
+    // iOS ignores AC Home over Bluetooth (consumer reports do arrive: volume up shows), and Button 2 goes Home
+    // only after the user maps it in AssistiveTouch, which needs a button the board does not have
+    // (iPhone 15, 2026-11-19). The error sends the app to the swipe up from the home bar.
+    if (hid_ble()) return "err no Home key over Bluetooth HID: swipe up from the home bar";
+    consumer.press(AC_HOME); delay(40); consumer.release();
+    return "ok";
+  }
   return "err unknown command";
 }
 
@@ -202,7 +296,11 @@ String typeText(const String &s) {
   for (int i = 0; i < total; i++) {
     int usb = 1;
     if (i > 0 && (i % TYPE_USB_EVERY) == 0) {
-      usb = usbReady() ? 1 : 0;
+#ifdef HID_TRANSPORT_BLE
+      if (hid_ble()) usb = ble_hid_ready() ? 1 : 0;  // no USB link to the phone: the wireless HID is the input
+      else
+#endif
+        usb = usbReady() ? 1 : 0;
       esp_task_wdt_reset();
     }
     type_stop_t stop = type_before_char(i, (uint32_t)(millis() - started), usb);
@@ -211,7 +309,11 @@ String typeText(const String &s) {
       type_reply(reply, sizeof reply, typed, total, stop);
       return String(reply);
     }
-    keyboard.write((uint8_t)s[i]);
+    if (!keyboard.write((uint8_t)s[i]) && hid_ble()) {  // BLE: the report did not go out; the rest would not either
+      char reply[64];
+      type_reply(reply, sizeof reply, typed, total, TYPE_STOP_ASLEEP);
+      return String(reply);
+    }  // USB: 0 is a byte with no key, skipped as before
     esp_task_wdt_reset();
     typed++;
   }
@@ -219,13 +321,33 @@ String typeText(const String &s) {
 }
 
 static arb_state arb;  // the app or the CLI drives the phone, never both: src/hid/arbiter.h
+static void releaseHeldBy(int side) {
+  if (arb_gone(&arb, side)) {
+    mouse.release(MOUSE_LEFT);
+    holdUntil = 0;
+  }
+}
+
 const char *const APP_BUSY = "err busy: the app is using the board";
 
 // An HID command from who; the side that leaves lets go of the button it held (loop()).
 String drive(const String &line, char who) {
   int sp = line.indexOf(' ');
   String cmd = sp < 0 ? line : line.substring(0, sp);
+#ifdef HID_TRANSPORT_BLE
+  // Queued for a phone that has since dropped or re-subscribed the pointer: its coordinates are stale.
+  if (hid_ble() && ble_cmd_stale() && cmd != "ping" && cmd != "pace") return "err Bluetooth HID session changed";
+#endif
   String reply = run(line);
+  bool counted = cmd != "ping" && cmd != "pace";  // the app pings every 2 s; neither moves anything
+#ifdef HID_TRANSPORT_BLE
+  if (hid_ble() && !ble_hid_command_ok()) {
+    holdUntil = 0;  // Recovery releases all inputs on the next poll.
+    // A `type` that stopped part-way says how far it got, so the app types only the rest.
+    if (!reply.startsWith("err typed ")) reply = "err Bluetooth HID report failed";
+  }
+#endif
+  if (counted) diag_hid_command(reply == "ok");
   arb_after(&arb, who == FROM_CLI ? ARB_CLI : ARB_APP, cmd.c_str(), reply == "ok");
   return reply;
 }
@@ -312,13 +434,26 @@ String board(const String &line, const String &id, char who) {
   if (who == FROM_CLI && !arb_allowed(ARB_CLI, ble_app_active()) &&
       cmd != "crash" && cmd != "net" && cmd != "ipv4") return APP_BUSY;
   if (cmd == "stream") {
-    if (arg != "on" && arg != "off") return "err usage: stream on|off";
-    video_stream(arg == "on", who);
+    unsigned long at = 0;
+    char extra;
+    bool resume = sscanf(arg.c_str(), "on at %lu %c", &at, &extra) == 1;
+    if (arg != "on" && arg != "off" && !resume) return "err usage: stream on [at MS]|off";
+    video_stream(arg != "off", who);
+    if (resume && who == FROM_CLI) video_cli_resume(at);
     return "ok";
   }
+  // A computer on the USB link with the board in USB input mode: the board's mouse and keyboard are that computer's
+  // own, so a tap would move its pointer. It may only switch the board to Bluetooth input (which restarts it with a
+  // serial-only USB port, hid_dual.cpp); no input until then.
+  bool usbLink = who == FROM_CLI && cli_slot() == CLI_USB_SLOT;
+  if (usbLink && !hid_ble() &&
+      (cmd == "move" || cmd == "click" || cmd == "press" || cmd == "release" || cmd == "abs" || cmd == "home" ||
+       cmd == "homescreen" || cmd == "flick" || cmd == "scroll" || cmd == "type" || cmd == "key"))
+    return "err switch the board to Bluetooth input first (hidmode ble)";
   // The CLI must not change what the app relies on: the mirroring format, the radio, the pairing.
   if (who == FROM_CLI && (cmd == "app" || cmd == "log" || cmd == "unpair" || cmd == "res" || cmd == "fps" ||
-                          cmd == "txpower" || cmd == "coex"))
+                          cmd == "txpower" || cmd == "coex" || (cmd == "hidmode" && !(usbLink && arg == "ble")) ||
+                          cmd == "ptrmode"))
     return "err not available from the CLI";
   if (cmd == "ipv4" && who == FROM_CLI) return net_ipv4(arg);
   if (cmd == "net" && who == FROM_CLI) {  // the board's Wi-Fi for the CLI's link (docs/cli-protocol.md, "Wi-Fi link")
@@ -332,9 +467,21 @@ String board(const String &line, const String &id, char who) {
     }
     return "ok " + net_json(false);
   }
+#ifdef M5_STOPWATCH
+  if (cmd == "ui" && who == FROM_APP)  // the screen (stopwatch_ui.h); unknown keys are ignored
+    return stopwatch_ui_line(arg.c_str()) ? "ok" : "err usage: ui {json} | ui off";
+  if (cmd == "swpress" && who == FROM_APP)  // tests over USB serial: a StopWatch button held MS
+    return stopwatch_press(arg.c_str()) ? "ok" : "err usage: swpress yellow|blue MS";
+  if ((cmd == "answer" || cmd == "answer+") && who == FROM_APP)  // a done task's answer, in parts (stopwatch_ui.h)
+    return stopwatch_answer_line(arg.c_str(), cmd == "answer+") ? "ok" : "err no screen";
+  if (cmd == "picks" && who == FROM_APP)  // the quick intents: yellow picks one (stopwatch_ui.h)
+    return stopwatch_picks_line(arg.c_str()) ? "ok" : "err usage: picks [\"name\", ...]";
+  if (cmd == "voice" && who == FROM_APP)  // what the app heard from the StopWatch's mic (voice_rec.h)
+    return stopwatch_voice_line(arg.c_str()) ? "ok" : "err usage: voice heard <text> | voice fail <code>";
+#endif
   if (cmd == "app" || cmd == "log") {  // debug relay: Mac -> app ("app run ...") and app -> Mac ("log ...")
     ble_reply(cmd + " " + arg);         // every peer sees it; each side ignores lines it doesn't handle
-    if (cmd == "log") Serial.println("log " + arg);  // and a Mac on USB serial
+    if (cmd == "log") cli_usb_print("log " + arg);  // and a Mac on USB serial
     return "ok";
   }
   // Phone audio for the CLI (docs/cli-protocol.md, "Phone audio"): the app shares what it heard, the CLI reads it
@@ -362,6 +509,13 @@ String board(const String &line, const String &id, char who) {
     return "ok";
   }
   if (cmd == "result") return recentReply(arg, who);
+#if defined(M5_STOPWATCH) || defined(HID_DUAL)
+  if (cmd == "ota") {  // the app's Update Board: start the Wi-Fi listener now (ota.h, ota_open)
+    if (arg != "on") return "err usage: ota on";
+    const char *why = ota_open();
+    return *why ? String("err ") + why : String("ok");
+  }
+#endif
   if (cmd == "logs") return board_log_page(arg);  // the RAM log, a page at a time (logbuf.h)
   if (cmd == "vdbg") return "ok " + video_debug();  // why a frozen screen stays frozen (video_link.cpp)
   if (cmd == "crash") return String("ok rst ") + resetReason() + ", last dump: " + lastCrash;
@@ -403,6 +557,28 @@ String board(const String &line, const String &id, char who) {
     lan_format_ip(lan_owner(), ip);
     return String("ok ") + (lan_owner() ? ip : "none") + (lan_locked() ? " locked" : "");
   }
+#ifdef HID_DUAL
+  if (cmd == "hidmode") {  // `hidmode` shows it; `hidmode usb|ble` saves it and restarts the board
+    if (!arg.length()) return String("ok ") + (hid_ble() ? "ble" : "usb");
+    if (arg != "usb" && arg != "ble") return "err usage: hidmode [usb|ble]";
+    if (!hid_mode_save(arg == "ble")) return "err could not save the mode";
+    restartAt = (millis() + 500) | 1;  // after the reply has gone out (BLE and serial)
+    return "ok " + arg + ", restarting";
+  }
+  // `ptrmode` shows the pointer; `ptrmode abs|rel` keeps it and restarts the board into it, as `hidmode` does
+  // (only one of the two mice can be in the USB descriptor, hid_dual.cpp; the Bluetooth report map is fixed at
+  // boot too); the same one answers at once. A USB setting: BLE mode is always relative (src/hid/ptr_mode.h).
+  // Both need AssistiveTouch on.
+  if (cmd == "ptrmode") {
+    if (!arg.length()) return String("ok ") + (hid_abs() ? "abs" : "rel");
+    if (arg != "abs" && arg != "rel") return "err usage: ptrmode [abs|rel]";
+    if (hid_ble() && arg == "abs") return "err the absolute pointer is USB only for now: over Bluetooth it can leave the screen stuck (issue #203)";
+    if ((arg == "abs") == hid_abs()) return "ok " + arg;
+    if (!hid_set_abs(arg == "abs")) return "err could not save the pointer mode";
+    restartAt = (millis() + 500) | 1;
+    return "ok " + arg + ", restarting";
+  }
+#endif
   if (cmd == "unpair") {
     const bool ownerErased = cli_forget_owner();
     const bool photoErased = photo_forget_key();
@@ -414,37 +590,55 @@ String board(const String &line, const String &id, char who) {
   return drive(line, who);
 }
 
-#if ABS_POINTER
-#define ABS_FIELD "\"abs\":1,"  // in the full and the short status: the app sends `abs` and skips calibration
-#else
-#define ABS_FIELD ""
-#endif
+// "abs":1 in the full and the short status while the pointer is the absolute mouse: the app sends `abs` and skips
+// calibration. "ptr" (the default image, either mode): the pointer can be switched with `ptrmode`.
+static const char *absField() { return absPointer() ? "\"abs\":1," : ""; }
+
+static const char *cliVia() { return cli_wifi() ? "wifi" : cli_slot() == CLI_USB_SLOT ? "usb" : "ble"; }
 
 String statusJson(bool full, char who) {
   static const char *apStates[] = {"idle", "connected", "streaming"};
   VideoStats v = video_stats(who);
-  char s[896];
+  char s[BOARD_STATUS_CAP];
   snprintf(s, sizeof s,
-           "{\"fw\":\"%s\",\"tchunk\":1," ABS_FIELD "\"up\":%lu,\"rst\":\"%s\",\"heap\":%u,\"psram\":%u,\"usb\":\"%s\",\"net\":\"%s\",\"ip\":\"%s\",\"sta\":%d,"
-           "\"ap\":\"%s\",\"w\":%u,\"h\":%u,\"kbps\":%lu,\"fps\":%.1f,\"idr\":%lu,\"gop\":%lu,\"vage\":%lu,\"ovf\":%lu,\"fz\":%d,\"kfr\":%d,"
+           "{\"fw\":\"%s\",\"tchunk\":1,%s\"up\":%lu,\"rst\":\"%s\",\"heap\":%u,\"psram\":%u,\"usb\":\"%s\",\"net\":\"%s\",\"ip\":\"%s\",\"sta\":%d,"
+           "\"ap\":\"%s\",\"w\":%u,\"h\":%u,\"kbps\":%lu,\"fps\":%.1f,\"idr\":%lu,\"gop\":%lu,\"vage\":%lu,\"ovf\":%lu,\"fz\":%d,\"kfr\":%d,\"lost\":%lu,\"own\":%d,"
            "\"ble\":{\"mtu\":%u,\"phy\":%u,\"kbps\":%lu,\"drop\":%lu,\"rdrop\":%lu,\"n\":%d},"
            "\"udp\":{\"n\":%d,\"kbps\":%lu,\"nack\":%lu,\"drop\":%lu}}",
-           FW_VERSION, millis(), resetReason(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           FW_VERSION, absField(), millis(), resetReason(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), usbState(), net_mode(), net_ip().c_str(), net_peers(),
            apStates[airplay_state()], cfg_width(), cfg_height(), (unsigned long)v.kbps, v.fps, (unsigned long)v.idr_ms,
-           (unsigned long)v.gop_bytes, (unsigned long)v.age_ms, (unsigned long)v.overflows, v.frozen, airplay_keyframe_supported(), ble_mtu(), ble_phy(), (unsigned long)ble_kbps(), (unsigned long)ble_drops(),
+           (unsigned long)v.gop_bytes, (unsigned long)v.age_ms, (unsigned long)v.overflows, v.frozen, airplay_keyframe_supported(), (unsigned long)v.lost, lan_locked(), ble_mtu(), ble_phy(), (unsigned long)ble_kbps(), (unsigned long)ble_drops(),
            (unsigned long)ble_reply_drops(), ble_peers(), wv_active(), (unsigned long)wv_kbps(),
            (unsigned long)wv_nacks(), (unsigned long)wv_drops());
   // owner: who drives the phone (app, cli, none); the CLI's busy is 1 while that is the app
   bool app = ble_app_active();
   if (who == FROM_CLI) {  // the CLI's own link, not the app's (ble.mtu above is the app's)
     size_t l = strlen(s);
-    snprintf(s + l - 1, sizeof s - l + 1, ",\"link\":{\"via\":\"%s\",\"mtu\":%u,\"kbps\":%lu}}", cli_wifi() ? "wifi" : "ble",
-             cli_mtu(), (unsigned long)(cli_wifi() ? cli_tcp_kbps() : ble_kbps()));
+    snprintf(s + l - 1, sizeof s - l + 1, ",\"link\":{\"via\":\"%s\",\"mtu\":%u,\"kbps\":%lu},\"txs\":%u}", cliVia(),
+             cli_mtu(), (unsigned long)(cli_wifi() ? cli_tcp_kbps() : cli_slot() == CLI_USB_SLOT ? cli_usb_kbps() : ble_kbps()),
+             ble_tx_stack_left());
   }
   const char *owner = arb_owner_name(arb_owner(app, cli_slot() >= 0));
   size_t len = strlen(s);
+  snprintf(s + len - 1, sizeof s - len + 1, "%s,\"src\":\"%s\"}", board_status_fields(), airplay_source());
+  len = strlen(s);
+#ifdef HID_TRANSPORT_BLE
+  if (hid_ble()) {  // the app tells a wireless-HID board by this field
+    snprintf(s + len - 1, sizeof s - len + 1, ",\"hid\":\"%s\"}", ble_hid_ready() ? "ok" : "off");
+    len = strlen(s);
+  }
+#endif
+#ifdef HID_DUAL
+  snprintf(s + len - 1, sizeof s - len + 1, ",\"hidm\":\"%s\",\"ptr\":\"%s\"}", hid_ble() ? "ble" : "usb",
+           hid_abs() ? "abs" : "rel");
+  len = strlen(s);
+#endif
   snprintf(s + len - 1, sizeof s - len + 1, ",\"owner\":\"%s\"}", owner);
+  // The Bluetooth name (the AirPlay name plus the suffix): iOS caches a peripheral's name, so after a reflash with
+  // another --name the app showed the old one until iOS read it again. Letters, digits and spaces only (flash.sh).
+  len = strlen(s);
+  snprintf(s + len - 1, sizeof s - len + 1, ",\"name\":\"%s %s\"}", receiverName.c_str(), board_suffix().c_str());
   // AirPlay audio: packets, sound segments, a segment going on, sender volume (dB), records lost to the app
   airplay_audio_stats au = airplay_audio();
   len = strlen(s);
@@ -455,17 +649,32 @@ String statusJson(bool full, char who) {
     len = strlen(s);
     snprintf(s + len - 1, sizeof s - len + 1, ",\"busy\":%d}", app);
   }
-  len = strlen(s);
-  snprintf(s + len - 1, sizeof s - len + 1, ",\"lost\":%lu,\"own\":%d}", (unsigned long)v.lost, lan_locked());
-  if (full) return s;
-  // MTU below ~250 (before the MTU exchange): keep only the fields the app needs to stay alive
-  snprintf(s, sizeof s, "{\"fw\":\"%s\",\"tchunk\":1," ABS_FIELD "\"up\":%lu,\"rst\":\"%s\",\"usb\":\"%s\",\"net\":\"%s\",\"ap\":\"%s\",\"fz\":%d,\"ble\":{\"mtu\":%u}",
-           FW_VERSION, millis(), resetReason(), usbState(), net_mode(), apStates[airplay_state()], v.frozen, ble_mtu());
-  snprintf(s + strlen(s), sizeof s - strlen(s), ",\"owner\":\"%s\",\"lost\":%lu,\"own\":%d", owner, (unsigned long)v.lost,
-           lan_locked());
+  if (full && strlen(s) < sizeof s - 1) return s;
+  // On small MTUs, keep control and reconnect fields first; include diagnostics only if they fit.
+  snprintf(s, sizeof s, "{\"fw\":\"%s\",\"tchunk\":1,%s\"up\":%lu,\"usb\":\"%s\",\"net\":\"%s\",\"ap\":\"%s\",\"src\":\"%s\",\"fz\":%d,\"owner\":\"%s\",\"own\":%d%s",
+           FW_VERSION, absField(), millis(), usbState(), net_mode(), apStates[airplay_state()], airplay_source(), v.frozen, owner,
+           lan_locked(), board_status_fields());
+#ifdef HID_TRANSPORT_BLE
+  if (hid_ble()) snprintf(s + strlen(s), sizeof s - strlen(s), ",\"hid\":\"%s\"", ble_hid_ready() ? "ok" : "off");
+#endif
+#ifdef HID_DUAL
+  // Required too: a status read returns this same compact object, so without it an app that never saw the full
+  // one took a dual board in USB mode for a USB-only board (no Input switch, wrong setup advice).
+  snprintf(s + strlen(s), sizeof s - strlen(s), ",\"hidm\":\"%s\",\"ptr\":\"%s\"", hid_ble() ? "ble" : "usb",
+           hid_abs() ? "abs" : "rel");
+#endif
   if (who == FROM_CLI)
-    snprintf(s + strlen(s), sizeof s - strlen(s), ",\"busy\":%d,\"ip\":\"%s\",\"link\":{\"via\":\"%s\",\"mtu\":%u}", app,
-             net_ip().c_str(), cli_wifi() ? "wifi" : "ble", cli_mtu());
+    snprintf(s + strlen(s), sizeof s - strlen(s), ",\"busy\":%d,\"ip\":\"%s\"", app, net_ip().c_str());
+  const size_t required = strlen(s);
+  snprintf(s + required, sizeof s - required, ",\"lost\":%lu", (unsigned long)v.lost);
+  // The CLI's stall check (#192): ms since the board's last frame from AirPlay. fz only says the GOP overflowed.
+  if (who == FROM_CLI) snprintf(s + strlen(s), sizeof s - strlen(s), ",\"vage\":%lu", (unsigned long)v.age_ms);
+  const size_t withLoss = strlen(s);
+  snprintf(s + withLoss, sizeof s - withLoss, ",\"rst\":\"%s\",\"ble\":{\"mtu\":%u}", resetReason(), ble_mtu());
+  if (who == FROM_CLI)
+    snprintf(s + strlen(s), sizeof s - strlen(s), ",\"link\":{\"via\":\"%s\",\"mtu\":%u}", cliVia(), cli_mtu());
+  const size_t room = who == FROM_CLI ? cli_ctrl_room(cli_mtu()) : ble_mtu() - 3u;
+  if (strlen(s) + 1 > room) s[withLoss + 1 <= room ? withLoss : required] = 0;
   strlcat(s, "}", sizeof s);
   return s;
 }
@@ -473,6 +682,7 @@ String statusJson(bool full, char who) {
 void statusTask(void *) {
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(1000));
+    diag_tick();
     if (ble_connected()) {
       String s = statusJson(true, FROM_APP);
       if (s.length() > ble_mtu() - 3u) s = statusJson(false, FROM_APP);
@@ -529,8 +739,13 @@ void startAirplay() {
 }
 
 void setup() {
+  board_begin();
+#ifdef HID_DUAL
+  hid_mode_load();  // before any HID starts: USB or BLE for this boot
+#endif
   Serial.begin(115200);
   board_log_begin();
+  board_log("firmware target: %s, input %s", firmware_target, hid_ble() ? "BLE HID" : "USB HID");
 #if OTA_CRASH_TEST  // flash.sh --crash-test: an image that never comes up, to check the rollback after an update
   delay(3000);
   abort();
@@ -538,26 +753,38 @@ void setup() {
 #if DEBUG_SERIAL
   for (int i = 0; i < 30 && !Serial; i++) delay(100);  // give a serial monitor 3 s to catch the boot lines
 #endif
+#ifdef HID_DUAL
+  hid_dual_begin();  // starts the USB HID devices; routes input to USB or BLE by this boot's mode
+#endif
   mouse.begin();
   keyboard.begin();
   consumer.begin();
-  USB.productName("HID Bridge");
-  USB.begin();
+  USB.begin();  // already up (CDCOnBoot): its VID/PID and names are set in usb_id.cpp
   esp_task_wdt_config_t wdt = {.timeout_ms = WATCHDOG_MS, .idle_core_mask = 0, .trigger_panic = true};
   esp_task_wdt_reconfigure(&wdt);
   esp_task_wdt_add(NULL);
   readCrash();
+  receiverName = boardName();
 
   net_begin();
   if (!video_begin()) board_log("video: no PSRAM for the GOP buffer");
   if (!wv_begin()) board_log("video: Wi-Fi video channel failed to start");
-  if (!ota_begin()) board_log("ota: failed to start");
+#ifndef HID_TRANSPORT_BLE
+  // The signed release channel only ships images for the standard USB board.
+  if (board_supports_usb_release() && !ota_begin()) board_log("ota: failed to start");
+#elif defined(HID_DUAL)
+  ota_log_slots();  // its listener starts on `ota on` (ota_open), in either mode: BLE mode has less RAM to spare
+#endif
   arb_init(&arb);
   cli_begin();
   if (!cli_tcp_begin()) board_log("cli: Wi-Fi link failed to start");
-  ble_begin(String(BOARD_NAME_TEXT " ") + board_suffix());
+  if (!cli_usb_begin()) board_log("cli: USB link failed to start");
+  ble_begin(receiverName + " " + board_suffix());
   startAirplay();
   xTaskCreatePinnedToCore(statusTask, "status", 4096, NULL, 1, NULL, 1);
+#ifdef M5_STOPWATCH
+  stopwatch_ui_start((receiverName + " " + board_suffix()).c_str());
+#endif
   board_log("boot %s fw %s: free internal heap %u (largest %u), PSRAM %u, reset %s\n", receiverName.c_str(), FW_VERSION,
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
@@ -567,18 +794,40 @@ void setup() {
 void loop() {
   static bool linked = false, cliLinked = false;
   esp_task_wdt_reset();
+#ifdef HID_TRANSPORT_BLE
+  if (hid_ble()) {
+    const auto session = ble_hid_session();
+    if (holdSession != session) holdUntil = 0;
+    ble_hid_command_begin(session);
+    ble_hid_poll(holdUntil != 0);
+  }
+#endif
+  if (restartAt && (int32_t)(millis() - restartAt) >= 0) {
+    board_log("hidmode/ptrmode: restarting into the new input mode");
+    delay(100);
+    ESP.restart();
+  }
   net_poll();
+#ifdef M5_STOPWATCH
+  // The screen's buttons, as unprompted reply lines like the `app` relay; the app ignores what it doesn't know.
+  stopwatch_ui_link(ble_hid_ready(), ble_app_connected());
+  stopwatch_ui_net(ble_peers() > 0 && !ble_app_connected() && !ble_hid_ready(), net_peers() > 0, airplay_state());
+  for (char b[32]; stopwatch_ui_next(b, sizeof b);) {
+    ble_reply(b);
+    cli_usb_print(b);
+  }
+#endif
   bool cli = cli_slot() >= 0;
   // A gesture cut off mid-way must not leave the button held (long press); only the side that went holds it.
   bool app = ble_app_connected(), appActive = ble_app_active();
   if (linked && !app) {
-    if (arb_gone(&arb, ARB_APP)) mouse.release(MOUSE_LEFT);
+    releaseHeldBy(ARB_APP);
     keyboard.releaseAll();
     video_stream(false, FROM_APP);
     appHears = false;  // until the app says so again
   }
   if (cliLinked && !cli) {
-    if (arb_gone(&arb, ARB_CLI)) mouse.release(MOUSE_LEFT);
+    releaseHeldBy(ARB_CLI);
     video_stream(false, FROM_CLI);
   }
   // The app wins: a CLI session up alongside it stops at once and is dropped shortly after, once its status
@@ -586,7 +835,7 @@ void loop() {
   static uint32_t cliDropAt = 0;
   if (appActive && cli) {
     if (!cliDropAt) {
-      if (arb_gone(&arb, ARB_CLI)) mouse.release(MOUSE_LEFT);
+      releaseHeldBy(ARB_CLI);
       video_stream(false, FROM_CLI);
       ble_cli_status(statusJson(true, FROM_CLI), statusJson(false, FROM_CLI));
       cliDropAt = millis() + 300;
@@ -612,34 +861,35 @@ void loop() {
   String line;
   // USB serial takes the same `<id> <command>` lines, for debugging from a Mac. Never wait for the rest of a line:
   // bytes without a newline (esptool's sync, say) held the loop until the watchdog reset the board.
-  static String serialLine;
-  bool serialDone = false;
-  while (Serial.available() && !serialDone) {
-    char ch = Serial.read();
-    if (ch == '\n') serialDone = true;
-    else if (serialLine.length() < 512) serialLine += ch;
-  }
-  if (serialDone) {
-    line = serialLine;
-    serialLine = "";
+  // cli_usb.cpp's task reads USB serial: the web Playground's records go to the CLI link, typed lines come here.
+  if (cli_usb_line(line)) {
     line.trim();
     if (line.startsWith("0 net ")) {
-      Serial.println(net_request(line.substring(6)) ? "0 ok" : "0 err invalid Wi-Fi settings");
+      cli_usb_print(net_request(line.substring(6)) ? "0 ok" : "0 err invalid Wi-Fi settings");
       return;
     }
-    if (line == "0 netinfo") { Serial.println("0 " + net_json(true)); return; }  // what the app reads over BLE (incl. vtok)
-    if (line == "0 netstatus") { Serial.println("0 " + net_json(false)); return; }
-    if (line == "0 hotspot-password") { Serial.println("0 " + net_hotspot_password()); return; }
-    if (line == "0 status") { Serial.println("0 " + statusJson(true, FROM_APP)); return; }
-    if (line == "0 owner-pair") { cli_usb_owner_pair(net_ip()); return; }
+    if (line == "0 netinfo") { cli_usb_print("0 " + net_json(true)); return; }  // what the app reads over BLE (incl. vtok)
+    if (line == "0 netstatus") { cli_usb_print("0 " + net_json(false)); return; }
+    if (line == "0 hotspot-password") { cli_usb_print("0 " + net_hotspot_password()); return; }
+    if (line == "0 status") { cli_usb_print("0 " + statusJson(true, FROM_APP)); return; }
+    if (line == "0 owner-pair" && !cli_usb_active()) { cli_usb_owner_pair(net_ip()); return; }
     if (line == "0 ipv4" || line.startsWith("0 ipv4 ")) {
-      Serial.println("0 " + net_ipv4(line.substring(7)));
+      cli_usb_print("0 " + net_ipv4(line.substring(7)));
       return;
     }
-    if (line == "0 photo-key") { photo_usb_pair(); return; }
+    if (line == "0 photo-key" && !cli_usb_active()) { photo_usb_pair(); return; }
+    if (line.startsWith("0 usbbench ") && !cli_usb_active()) {  // USB serial throughput: N KB of filler, then the time it took to queue them
+      static uint8_t fill[512];
+      memset(fill, 0xA5, sizeof fill);
+      uint32_t kb = line.substring(11).toInt(), t0 = millis();
+      for (uint32_t i = 0; i < kb * 2; i++) Serial.write(fill, sizeof fill);
+      Serial.flush();
+      Serial.printf("\n0 usbbench %lu KB in %lu ms\n", (unsigned long)kb, (unsigned long)(millis() - t0));
+      return;
+    }
     int sp = line.indexOf(' ');
     String id = sp < 0 ? line : line.substring(0, sp);
-    Serial.println(id + " " + board(sp < 0 ? "" : line.substring(sp + 1), id, FROM_APP));
+    cli_usb_print(id + " " + board(sp < 0 ? "" : line.substring(sp + 1), id, FROM_APP));
     return;
   }
   char who;

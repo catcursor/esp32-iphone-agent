@@ -4,7 +4,7 @@ import SwiftUI
 /// run sends to the model and to Jev is covered by their own consent (SendConsentSheet).
 struct PrivacyLists: View {
     var body: some View {
-        Section {
+        HeaderSection {
             entry("Kept on this iPhone", Self.kept)
             entry("Never collected", Self.never)
         } header: {
@@ -34,9 +34,9 @@ struct UsageStatsSection: View {
 
     var body: some View {
         if Analytics.available {
-            Section {
+            HeaderSection {
                 Toggle("Share anonymous usage stats", isOn: $on)
-                    .onChange(of: on) { _, value in Analytics.consentChanged(value) }
+                    .onValueChange(of: on) { _, value in Analytics.consentChanged(value) }
             } footer: {
                 Text("Helps improve setup and runs: which setup steps finish, run results, step counts and timings, the model provider, model speed and token counts, app and iOS version, and crash reports. Never your tasks, screenshots, model replies, keys or addresses.")
             }
@@ -67,7 +67,7 @@ struct ConsentSheet: View {
                     Section { Text("Once a model is set up, you'll be asked before a run sends anything to it.").font(.subheadline) }
                 }
                 PrivacyLists()
-                Section {
+                HeaderSection {
                     Toggle("Keep run data for sharing", isOn: $keep)
                 } footer: {
                     Text("Lets you export redacted runs from Settings › Privacy to share with the community. You can change this anytime.")
@@ -75,7 +75,7 @@ struct ConsentSheet: View {
                 UsageStatsSection()
                 SendConsentFooter(policy: AboutView.privacyPolicy)
             }
-            .listSectionSpacing(Space.l)
+            .sectionSpacing(Space.l)
             .navigationTitle("Your Data")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -118,11 +118,11 @@ struct PrivacySettingsView: View {
         }
         .navigationTitle("Privacy")
         .onAppear { runs.reload() }
-        .onChange(of: picked) { package = nil }
+        .onValueChange(of: picked) { package = nil }
     }
 
     @ViewBuilder private var export: some View {
-        Section {
+        HeaderSection {
             ForEach(runs.runs.filter { !$0.imported }) { run in
                 Button { toggle(run.id) } label: {
                     HStack {
@@ -138,7 +138,7 @@ struct PrivacySettingsView: View {
         } header: {
             Text("Export run data")
         }
-        Section {
+        HeaderSection {
             if let package {
                 Text("\(package.runs) runs, \(ByteCountFormatter.string(fromByteCount: Int64(package.bytes), countStyle: .file)), redacted")
                 ShareLink(item: package.url) { Label("Share", systemImage: "square.and.arrow.up") }

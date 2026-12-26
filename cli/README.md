@@ -27,7 +27,7 @@ The Linux x64 RapidOCR build requires glibc 2.38 or later, available on Debian 1
 
 Each item in `data.ocr.items[]` includes the recognized `text`, bounding `box`, `center` and a `tap` point ready for `io tap X,Y`. The agent can distinguish repeated labels by context or use the image directly for icons. With `--output -`, stdout contains the image and stderr carries the OCR metadata. A freshness status of `unconfirmed` means the client is replaying buffered video or waiting for a frame after the latest input. Keep the session open and capture again before choosing another point.
 
-Run `esp32agent calibrate` on a still portrait screen at setup and whenever you move the board to another iPhone. The command compares one move with five moves over the same distance on each axis. It saves the mapping under the board ID on this computer and returns `data.span` and `data.strokes`. Each axis reports the commanded distance in mouse units, the two measured distances in pixels and the offset in pixels per additional move. The CLI applies the correction automatically.
+Run `esp32agent calibrate` on a still portrait screen at setup and whenever you move the board to another iPhone. The command compares one move with five moves over the same distance on each axis. It saves the mapping by board ID and reported phone model on this computer and returns `data.span` and `data.strokes`. Each axis reports the commanded distance in mouse units, the two measured distances in pixels and the offset in pixels per additional move. The CLI applies the correction automatically.
 
 The first positional gesture of a session checks two pointer locations. A change in frame dimensions triggers another check. Run `esp32agent calibrate --verify` to inspect the requested and observed positions and errors. Both commands need live mirroring and a visible pointer.
 
@@ -72,6 +72,7 @@ The first positional gesture of a session checks two pointer locations. A change
 | `report --intent NAME [--screenshots]` | prepare a mail with one intent for the developer (see below); interactive |
 | `upgrade [--check] [--force]` | install the latest release (`--check`: `current`, `latest`, `update_available`) |
 | `mcp` | MCP server on stdio |
+| `serve [--listen ADDR] [--relay URL]`, `serve token` | the MCP tools for an agent on another computer (see [Remote agents](#remote-agents)) |
 | `skill install` | writes the agent skill to `~/.claude/skills/esp32agent/` |
 | `daemon [stop]`, `version` | |
 
@@ -89,6 +90,29 @@ Once mirroring or the link stops, ten minutes of inactivity closes the daemon. A
 ## Agents
 
 Copy `skills/iphone-lan` into the Codex skills directory, normally `~/.codex/skills/iphone-lan`. For Claude Code, run `esp32agent skill install` to write the embedded English skill. Both skills use the CLI directly. The `esp32agent mcp` entry point is also available for other integrations.
+
+## Remote agents
+
+The board talks Bluetooth to the computer next to the phone, so the CLI runs there. `esp32agent serve` lets an agent
+somewhere else (another computer, a cloud agent) use the same MCP tools:
+
+```sh
+esp32agent serve                                  # MCP over HTTP on http://127.0.0.1:7300/mcp
+esp32agent serve --listen 0.0.0.0:7300            # reachable on your network (or put it behind your VPN)
+esp32agent serve --relay https://relay.example/p  # dial out to a relay: no open port, works behind NAT
+esp32agent serve token                            # the token every request needs
+claude mcp add --transport http esp32agent http://HOST:7300/mcp --header "Authorization: Bearer TOKEN"
+```
+
+- Every request needs `Authorization: Bearer <token>`. The token is `ESP32AGENT_SERVE_TOKEN`, or one made on first use
+  and kept in the config dir (`serve-token`, readable only by you). A request with a browser `Origin` other than
+  localhost is refused.
+- HTTP is MCP's Streamable HTTP transport: POST one JSON-RPC message to `/mcp`, the reply comes back as JSON.
+- Relay: the CLI long-polls `GET URL/next` (200 with `{"id": "...", "message": <JSON-RPC>}`, or 204 when nothing came
+  in time), runs the message and posts the reply to `URL/reply/<id>`, both with the token. Any server that keeps this
+  contract can be the relay. A relay that is down is retried after 1 s, doubling up to 30 s.
+- One tool call runs at a time, so two agents never interleave their taps; actions go into `history` as usual.
+- The agent sees the phone's screen: give it a phone and accounts you are fine with it seeing.
 
 ## History and intents
 
@@ -117,6 +141,28 @@ folder: typed text becomes `•••`, IP addresses are removed, and with `--sc
 It prints exactly what the file holds (name, prompt, hints, step count, screenshots, path) and continues only when
 you type `y`: then it opens a mail to `intents@manina.ai` in your mail app and shows the file. Attach it and send
 it yourself; esp32agent never sends anything.
+
+## Android phones
+
+With a board flashed for Android (`hardware/flash.sh --android`, see `docs/bluetooth-hid.md`), the same commands
+drive an Android phone running the Manina app. The phone doesn't AirPlay, so the app shares its screen itself:
+
+1. Pair the board with the phone in the app, and `esp32agent pair` within 3 minutes of powering the board.
+2. In the app: Settings › Board › Computer (CLI), turn on **Share screen with the computer**, tap **Start sharing**
+   and accept Android's capture dialog (it asks every time). A notification with Stop shows while it shares.
+3. Put the computer on the phone's Wi-Fi. `esp32agent screenshot` connects to the phone and writes its screen.
+
+- **Trust.** For each sharing session the app makes a new key and leaves it, with the phone's LAN address, on the
+  board over its bonded Bluetooth link. The CLI reads it back over its own paired, encrypted session, so only a
+  computer paired with this board can connect; the frames are AES-GCM with keys from that handshake
+  (`docs/cli-protocol.md`, "Android screen"). Nothing goes through a server.
+- **Taps** still go through the board. On most phones the board's pen lands where it points: no calibration, no
+  aiming (`calibrate` says so). On old kernels (Android 6, the app's mouse mode) the mouse is calibrated and aimed
+  on the shared frames as on an iPhone. `io button HOME` sends Meta+Enter; Back is `io keys esc`.
+- **The app wins.** Starting a task or a recording in the app ends the sharing, and the CLI gets
+  `the app said: busy: the Manina app is running a task on the phone`; start sharing again afterwards.
+- `screencapture` streams `--format mjpeg` only. `ESP32AGENT_SCREEN=airplay|android` overrides the screen source
+  (the board's status says `abs` on an Android build).
 
 ## Limits
 

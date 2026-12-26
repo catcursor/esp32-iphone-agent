@@ -35,9 +35,9 @@ const usage = `esp32agent: see and drive an iPhone through an ESP32 Agent board.
   usb PORT wifi join SSID [--password-stdin] | hotspot | static IPv4 | dhcp
   devices                          show the USB-paired board, or discover nearby Bluetooth boards
   pair | unpair                    manage legacy Bluetooth pairing
-  screenshot [--format png|jpeg] [--quality N] [--output PATH|-]
+  screenshot [--format png|jpeg] [--quality N] [--scale F] [--max-size N] [--output PATH|-]
                                    OCR and geometry in JSON; with --output -, image on stdout and JSON on stderr
-  io tap X,Y [--aim] [--count N]   full-screen pixels (use OCR item's tap point); --count 2 double-taps
+  io tap X,Y [--aim [--strict]] [--count N]   full-screen pixels (use OCR item's tap point); --count 2 double-taps
   io tap-text LABEL [--locate] [--aim]   find a unique visible text label on the full screen
   io tap-grid X,Y --step N [--locate] [--aim]   graph units per grid cell (or NX,NY)
   io longpress X,Y [--duration MS]
@@ -75,12 +75,16 @@ const usage = `esp32agent: see and drive an iPhone through an ESP32 Agent board.
   report --intent NAME [--screenshots]   prepare a mail to the developer with one intent; you send it
   upgrade [--check] [--force]      install the latest release
   mcp                              MCP server on stdio
+  serve [--listen ADDR] [--relay URL]   the MCP tools for an agent on another computer: MCP over HTTP on
+                                   ADDR (default 127.0.0.1:7300), and/or dialing out to a relay; token required
+  serve token                      the token (ESP32AGENT_SERVE_TOKEN, else made once in the config dir)
   skill install                    agent skill for Claude Code / Codex
   logs [--board] [--save]          the CLI's log; --board the board's; --save one file for support
   daemon [stop]                    the background process (started automatically)
   version
 
   --device ID or ESP32AGENT_DEVICE when several boards are around.
+  Android phone (board flashed --android): in the Manina app, Settings › Board › Share screen with the computer.
 `
 
 var errUnsupported = errors.New("not supported on ESP32 Agent")
@@ -167,6 +171,8 @@ func (a *App) Run(args []string) int {
 		return a.daemon(*idle, keepMirror)
 	case "mcp":
 		return a.mcp(os.Stdin)
+	case "serve":
+		return a.serve(rest)
 	case "history":
 		return a.history(rest)
 	case "intent", "intents":
@@ -270,6 +276,9 @@ func (a *App) io(fs *flag.FlagSet, dev *string, args []string) int {
 	aim := fs.Bool("aim", false, "find the pointer on screen and correct a miss before tapping")
 	locate := fs.Bool("locate", false, "return the target in full-size screenshot pixels without tapping")
 	step := fs.String("step", "", "graph units per grid cell on both axes, or separate X,Y steps")
+	pick := fs.Bool("pick", false, "text with Chinese: leave the last piece composing, to tap its candidate")
+	flick := fs.Bool("flick", false, "swipe: let go while still moving (system gestures) instead of resting at the end")
+	strict := fs.Bool("strict", false, "with --aim: require a visible target pointer (always required for direct LAN control)")
 	ms := fs.Int("duration", 1000, "long press, ms")
 	count := fs.Int("count", 1, "taps in a row at the point (2: double tap)")
 	pos, err := parse(fs, args)
@@ -280,7 +289,7 @@ func (a *App) io(fs *flag.FlagSet, dev *string, args []string) int {
 		return a.fail(errors.New("usage: esp32agent io tap|tap-text|tap-grid|longpress|swipe|text|keys|button ..."))
 	}
 	sub, arg := pos[0], strings.Join(pos[1:], " ")
-	req := daemon.Request{Cmd: sub, Device: *dev, Aim: *aim, Ms: *ms, Count: *count, Text: arg}
+	req := daemon.Request{Cmd: sub, Device: *dev, Aim: *aim, Strict: *strict, Flick: *flick, Pick: *pick, Ms: *ms, Count: *count, Text: arg}
 	if *locate && sub != "tap-text" && sub != "tap-grid" {
 		return a.fail(errors.New("--locate is available for tap-text and tap-grid"))
 	}

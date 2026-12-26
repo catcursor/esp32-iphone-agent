@@ -26,7 +26,7 @@ struct AgentStatusWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: SharedState.kind, provider: AgentProvider()) { entry in
             AgentWidgetView(entry: entry)
-                .containerBackground(.fill.tertiary, for: .widget)
+                .widgetBackground()
         }
         .configurationDisplayName(AppName.current)
         .description("See whether the agent is ready and run your saved intents.")
@@ -84,13 +84,15 @@ struct AgentWidgetView: View {
                 statusText.font(.subheadline.weight(.semibold)).lineLimit(2).minimumScaleFactor(0.8)
             }
             .frame(width: 96, alignment: .leading)
-            if snap.intents.isEmpty {
+            if !snap.intents.contains(where: { $0.ready != false }) {
                 Text("Save an intent in the app to run it from here.")
                     .font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity)
             } else {
                 VStack(spacing: 6) {
-                    ForEach(snap.intents.prefix(4)) { item in
-                        Button(intent: RunSavedIntentIntent(intent: SavedIntentEntity(item))) {
+                    // only intents that run from here: a fresh install listed the text and call templates first, and
+                    // they could not run (2026-12-07)
+                    ForEach(snap.intents.filter { $0.ready != false }.prefix(4)) { item in
+                        IntentButton(intent: RunSavedIntentIntent(intent: SavedIntentEntity(item)), fallback: AgentActivityAttributes.quickURL) {
                             Label { Text(verbatim: item.name).lineLimit(1) } icon: { Image(systemName: item.symbol) }
                                 .font(.caption.weight(.medium))
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -134,6 +136,7 @@ struct AgentWidgetView: View {
 }
 
 /// Control Center: run the last intent; stop the agent.
+@available(iOS 18.0, *)  // Control Center controls: iOS 18
 struct RunLastIntentControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "RunLastIntent") {
@@ -147,6 +150,7 @@ struct RunLastIntentControl: ControlWidget {
 }
 
 /// Control Center (or the Action button): the quick task sheet, to type a task or pick an intent.
+@available(iOS 18.0, *)  // Control Center controls: iOS 18
 struct QuickTaskControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "QuickTask") {
@@ -159,6 +163,7 @@ struct QuickTaskControl: ControlWidget {
     }
 }
 
+@available(iOS 18.0, *)  // Control Center controls: iOS 18
 struct StopAgentControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "StopAgent") {
@@ -171,18 +176,21 @@ struct StopAgentControl: ControlWidget {
     }
 }
 
+@available(iOS 17.0, *)
 #Preview("Small", as: .systemSmall) {
     AgentStatusWidget()
 } timeline: {
     AgentEntry(date: .now, snapshot: .preview)
 }
 
+@available(iOS 17.0, *)
 #Preview("Medium", as: .systemMedium) {
     AgentStatusWidget()
 } timeline: {
     AgentEntry(date: .now, snapshot: .preview)
 }
 
+@available(iOS 17.0, *)
 #Preview("Lock Screen", as: .accessoryRectangular) {
     AgentStatusWidget()
 } timeline: {

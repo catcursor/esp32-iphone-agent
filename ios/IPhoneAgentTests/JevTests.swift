@@ -56,8 +56,7 @@ import XCTest
         d.set(.model, on: false, freeLine: true)  // the free line keeps the model on
         XCTAssertTrue(d.isOn(.model))
         var own = Deciders.standard(freeLine: false)
-        XCTAssertEqual(own.mode, .modelOnly)
-        own.set(.jev, on: true, freeLine: false)
+        XCTAssertEqual(own.mode, .jevFirst)  // bring your own key: Manina AI clicks on by default
         own.set(.model, on: false, freeLine: false)
         XCTAssertEqual(own.mode, .jevOnly)
         own.set(.jev, on: false, freeLine: false)  // never both off
@@ -76,6 +75,10 @@ import XCTest
         XCTAssertEqual(Deciders.load(freeLine: false).mode, .modelFirst)
         JevConsent.revoke()
         XCTAssertEqual(Deciders.load(freeLine: false).mode, .modelOnly)
+        defaults.removeObject(forKey: Deciders.key(freeLine: false))
+        defaults.set(try? JSONEncoder().encode(Deciders(order: [.jev, .model], off: [.jev])), forKey: "deciders.own")
+        XCTAssertEqual(Deciders.load(freeLine: false).mode, .jevFirst)  // the old default saved by the panel is gone
+        defaults.removeObject(forKey: "deciders.own")
     }
 
     func testParsesTheActorPrompt() {
@@ -246,6 +249,19 @@ import XCTest
         }
     }
 
+    func testManinaKeyRefusalsHandTheRunToTheModel() throws {
+        for reason in ["key_balance", "key_limit", "key_invalid"] {
+            let json = Data(#"{"accept":false,"reason":"\#(reason)","ms":0}"#.utf8)
+            let answer = try JSONDecoder().decode(JevAnswer.self, from: json)
+            XCTAssertTrue(answer.userSideMessage?.contains("Manina AI") == true, reason)  // no TypeSafe key set
+        }
+        func message(_ reason: String) -> String? {
+            try? JSONDecoder().decode(JevAnswer.self, from: Data(#"{"accept":false,"reason":"\#(reason)"}"#.utf8)).userSideMessage
+        }
+        XCTAssertNotEqual(message("key_limit"), message("key_balance"), "a spending limit is not an empty balance")
+        XCTAssertTrue(message("key_limit")?.contains("spending limit") == true)
+    }
+
     // MARK: client
 
     func testStepClientSendsTheStepAndReadsTheAnswer() async throws {
@@ -303,6 +319,21 @@ import XCTest
         XCTAssertEqual(wait?.taken, false)
     }
 
+    func testTypeSafeRequestAsksOneBoxWithTheGoalInTheState() {
+        let steps = JevRules.planSteps("1. Open Notes\n2. Tap New note")
+        let body = JevRules.request(goal: JevRules.stepGoal("make a note", "1. Open Notes\n2. Tap New note", nil),
+                                    steps: steps, image: Data([1, 2]), model: "jev-latest")
+        let questions = body["questions"] as? [String: Any] ?? [:]
+        XCTAssertEqual(Set(questions.keys), ["step", "operation", "box_now"])
+        let state = body["state"] as? [String: String] ?? [:]
+        XCTAssertEqual(state["screenshot"], "screenshot-1")
+        XCTAssertTrue(state["task"]?.hasPrefix("make a note\nPlan:\n1. Open Notes") == true)
+        let ids = ["step 1", "step 2", "done", "other"], ops = Array(JevRules.operations.keys)
+        let box: [String: Any] = ["confidence": 0.95, "box": ["top": 0.1, "bottom": 0.2, "left": 0.4, "right": 0.6]]
+        let tap = JevRules.reply(steps: steps, response: ["answers": ["step": choice("step 2", ids), "operation": choice("TAP", ops), "box_now": box]])
+        XCTAssertEqual(tap?.do, "tap 500 150")
+    }
+
     func testTypeSafeFloorsPerOperationAsTheServer() {
         let steps = JevRules.planSteps("1. Open Notes\n2. Tap New note\n3. Type \"milk\"")
         let ids = ["step 1", "step 2", "step 3", "done", "other"], ops = Array(JevRules.operations.keys)
@@ -340,5 +371,22 @@ import XCTest
         XCTAssertTrue(AgentLoop.modelLooksNext(["tap", "swipe"]), "several gestures: the plan is behind")
         XCTAssertFalse(AgentLoop.modelLooksNext(["tap"]))
         XCTAssertFalse(AgentLoop.modelLooksNext(["note"]), "nothing moved")
+    }
+}
+
+/// Jev is retired as a name (1.0.21 gate: the Model page said "Jev takes the plain steps…" under a row titled
+/// "Manina AI"): every footer on the Model page names Manina AI.
+@MainActor final class ModelPageCopyTests: XCTestCase {
+    func testModelPageFootersSayManinaAINotJev() {
+        let modes: [Deciders.Mode] = [.jevFirst, .modelFirst, .jevOnly, .modelOnly]
+        for mode in modes {
+            for freeLine in [false, true] {
+                let text = DecidersPanel.footer(mode, freeLine: freeLine)
+                XCTAssertFalse(text.contains("Jev"), "\(mode) freeLine=\(freeLine): \(text)")
+            }
+        }
+        XCTAssertTrue(DecidersPanel.footer(.jevFirst, freeLine: true).hasPrefix("Manina AI takes the plain steps"))
+        XCTAssertFalse(DecidersPanel.askBothNote.contains("Jev"))
+        XCTAssertTrue(DecidersPanel.askBothNote.contains("Manina AI"))
     }
 }
